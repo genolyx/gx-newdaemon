@@ -7,6 +7,7 @@ Merges:
 """
 
 import os
+import re
 import json
 import logging
 from typing import Optional, Dict, Any, List, Tuple
@@ -21,6 +22,7 @@ from .models import (
     ClientDetailResponse, PartnerClientResponse,
 )
 from .auth_client import auth_request, get_auth_headers
+from .http_trace import trace_api_exchange
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +52,33 @@ async def get_order_sequencing_data(order_id: str) -> List[SequencingRecord]:
     ) for r in records]
 
 
+def _pair_sequencing_records(records: List[SequencingRecord]) -> Tuple[SequencingRecord, SequencingRecord]:
+    """Match R1/R2 by filename. The platform list order is not a read order."""
+    patterns = (
+        (re.compile(r"_R1[_.]", re.IGNORECASE), re.compile(r"_R2[_.]", re.IGNORECASE)),
+        (re.compile(r"_1\.(fastq|fq)\.gz$", re.IGNORECASE), re.compile(r"_2\.(fastq|fq)\.gz$", re.IGNORECASE)),
+    )
+    r1 = r2 = None
+    for r1_pattern, r2_pattern in patterns:
+        for record in records:
+            name = record.asset.filename or record.asset.path or ""
+            if r1 is None and r1_pattern.search(name):
+                r1 = record
+            elif r2 is None and r2_pattern.search(name):
+                r2 = record
+        if r1 and r2:
+            return r1, r2
+    names = [record.asset.filename for record in records]
+    raise RuntimeError("Could not pair R1/R2 FASTQ files: " + ", ".join(names))
+
+
 async def resolve_portal_submit(order_id: str, service_type: str, payload: dict) -> SubmitOrderDto:
     """Resolve omitted metadata from documented order/organization APIs."""
     data = dict(payload)
     required = ("patientBirthDate", "sequencingDataMethod", "labIdentifier")
     if any(data.get(key) is None for key in required):
-        if not (settings.api_access_key or "").strip() and (not settings.api_username or not settings.api_password):
-            raise RuntimeError("Configure API_ACCESS_KEY to resolve order metadata")
+        if not (settings.api_username or "").strip() or not (settings.api_password or "").strip():
+            raise RuntimeError("Configure API_USERNAME and API_PASSWORD to resolve order metadata")
         response = await auth_request("GET", f"{settings.platform_api_base}/orders/{order_id}")
         order = response.json()["body"]
         fields = order.get("serviceData") or {}
@@ -122,6 +144,7 @@ async def _download_single_fastq(file_id: str, file_path: str, local_dir: str) -
     logger.info(f"Downloading FASTQ from S3: {file_url[:80]}...")
     async with httpx.AsyncClient() as client:
         file_resp = await client.get(file_url, timeout=600.0)
+        trace_api_exchange("GET", file_url, {}, None, file_resp, direction="Daemon ---------> Storage")
         file_resp.raise_for_status()
     local_path = os.path.join(local_dir, os.path.basename(file_path))
     with open(local_path, "wb") as f:
@@ -160,18 +183,23 @@ async def handle_download_fastq_order(
         await notify_platform_failure(order_id, error_msg)
         raise RuntimeError(error_msg)
 
+    r1, r2 = _pair_sequencing_records(seqs)
     lab_name = lab_identifiers[0] if lab_identifiers else None
-    return FullOrder(
+    order = FullOrder(
         orderId=order_id,
         clientId="",
         sequencingDataMethod=dto.sequencingDataMethod,
         lab=lab_name,
         age=patient_age,
-        r1_id=seqs[0].id,
-        r2_id=seqs[1].id,
-        r1_path=seqs[0].asset.path,
-        r2_path=seqs[1].asset.path,
+        r1_id=r1.id,
+        r2_id=r2.id,
+        r1_path=r1.asset.path,
+        r2_path=r2.asset.path,
     )
+    local_r1, local_r2 = await download_fastqs(order)
+    order.r1_path = local_r1
+    order.r2_path = local_r2
+    return order
 
 
 async def handle_local_fastq_order(
@@ -407,13 +435,13 @@ class PlatformClient:
                 while chunk := source.read(1024 * 1024):
                     yield chunk
 
+        put_headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(os.path.getsize(path)),
+        }
         async with httpx.AsyncClient(timeout=300.0) as client:
-            response = await client.put(
-                url, content=chunks(), headers={
-                    "Content-Type": content_type,
-                    "Content-Length": str(os.path.getsize(path)),
-                },
-            )
+            response = await client.put(url, content=chunks(), headers=put_headers)
+            trace_api_exchange("PUT", url, put_headers, f"<{os.path.getsize(path)} bytes>", response, direction="Daemon ---------> Storage")
             response.raise_for_status()
 
     async def upload_all_outputs(

@@ -10,7 +10,7 @@ import httpx
 from app import auth_client, platform_client
 from app.auth_client import AuthClient
 from app.config import Settings, settings
-from app.models import NotificationStatus
+from app.models import NotificationStatus, OrderDetailSubmit, SubmitOrderDto
 
 
 class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +62,7 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         await client.logout()
         self.assertEqual(self.paths(), [("POST", "/api/auth/login"), ("POST", "/api/auth/refresh"), ("POST", "/api/auth/logout")])
         self.assertEqual(json.loads(self.requests[-1].content), {"refreshToken": "refresh"})
+        self.assertTrue(all(request.headers.get("User-Agent") == "GX-Daemon/1.0" for request in self.requests))
         self.assertFalse(client.has_valid_token)
 
     async def test_order_service_data(self):
@@ -85,6 +86,44 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         path = await platform_client._download_single_fastq("SEQ", records[0].asset.path, self.temp.name)
         self.assertEqual(Path(path).read_bytes(), b"FASTQ")
         self.assertEqual(self.paths()[:2], [("GET", "/api/sequencing-data/orders/ORDER"), ("GET", "/api/sequencing-data/SEQ")])
+
+    async def test_remote_fastq_is_downloaded_and_paired_by_name(self):
+        original_fastq_dir = settings.fastq_base_dir
+        self.addCleanup(setattr, settings, "fastq_base_dir", original_fastq_dir)
+        settings.fastq_base_dir = self.temp.name
+        def reply(request):
+            if request.url.host == "storage.test":
+                content = b"R1" if request.url.path.endswith("/r1") else b"R2"
+                return httpx.Response(200, content=content)
+            if request.url.path.endswith("/orders/DGNPR26120002"):
+                return httpx.Response(200, json={"body": [
+                    {"id": "S2", "filename": "DGNPR26120002_A260429_R2.fastq.gz"},
+                    {"id": "S1", "filename": "DGNPR26120002_A260429_R1.fastq.gz"},
+                ]})
+            if request.url.path.endswith("/S1"):
+                return httpx.Response(200, json={"body": {"url": "https://storage.test/r1"}})
+            return httpx.Response(200, json={"body": {"url": "https://storage.test/r2"}})
+        self.reply = reply
+        dto = SubmitOrderDto(
+            patientBirthDate="1990-01-01", sequencingDataMethod="REMOTE",
+            labIdentifier=["lab"], type="NIPT",
+        )
+        order = await platform_client.fetch_full_order(
+            "DGNPR26120002",
+            OrderDetailSubmit(id="DGNPR26120002", clientId="", age=30, labIdentifier=["lab"]),
+            dto,
+        )
+        self.assertTrue(order.r1_path.endswith("DGNPR26120002_A260429_R1.fastq.gz"))
+        self.assertTrue(order.r2_path.endswith("DGNPR26120002_A260429_R2.fastq.gz"))
+        self.assertEqual(Path(order.r1_path).read_bytes(), b"R1")
+        self.assertEqual(Path(order.r2_path).read_bytes(), b"R2")
+        self.assertEqual(self.paths(), [
+            ("GET", "/api/sequencing-data/orders/DGNPR26120002"),
+            ("GET", "/api/sequencing-data/S1"),
+            ("GET", "/r1"),
+            ("GET", "/api/sequencing-data/S2"),
+            ("GET", "/r2"),
+        ])
 
     async def test_organization_paths_and_prefix(self):
         self.reply = lambda r: httpx.Response(200, json={"body": {"id": "CLIENT", "name": "Client", "prefix": "GX"}})
@@ -183,7 +222,7 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_submit_missing_credentials_does_not_call_platform(self):
         with patch.object(settings, 'api_username', None), patch.object(settings, 'api_password', None):
-            with self.assertRaisesRegex(RuntimeError,'API_ACCESS_KEY'):
+            with self.assertRaisesRegex(RuntimeError,'API_USERNAME'):
                 await platform_client.resolve_portal_submit('ORDER','NIPT',{})
         self.assertEqual(self.requests,[])
 
@@ -193,26 +232,61 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dto.type,'NIPT')
         self.assertEqual(self.requests,[])
 
-    async def test_access_key_auth_never_logs_in(self):
+    async def test_daemon_key_is_only_used_for_analysis_result_post(self):
         with patch.object(settings, 'api_access_key', 'test-daemon-key'):
             client = AuthClient()
-            with patch.object(client, '_perform_login', side_effect=AssertionError('must not login')):
-                headers = await client.get_auth_headers()
-                self.assertEqual(headers['X-API-KEY'],'test-daemon-key')
-                self.assertNotIn('Authorization',headers)
+            with patch.object(client, 'get_token', return_value='platform-token') as get_token:
+                await client.auth_request('POST','https://new-api.genolyx.com/api/analysis-results/ORDER')
                 await client.auth_request('GET','https://new-api.genolyx.com/api/orders/ORDER')
-                await client.logout()
+                await client.auth_request('GET','https://new-api.genolyx.com/api/sequencing-data/orders/ORDER')
+                await client.auth_request('PATCH','https://new-api.genolyx.com/api/orders/ORDER/failed')
+                await client.auth_request('POST','https://new-api.genolyx.com/api/analysis-results/ORDER/tar')
         self.assertEqual(self.requests[0].headers['X-API-KEY'],'test-daemon-key')
         self.assertNotIn('Authorization',self.requests[0].headers)
-        self.assertEqual(len(self.requests),1)
+        self.assertEqual(get_token.call_count, 4)
+        for request in self.requests[1:]:
+            self.assertEqual(request.headers['Authorization'],'Bearer platform-token')
+            self.assertNotIn('X-API-KEY', request.headers)
 
-    async def test_access_key_401_does_not_attempt_jwt_refresh(self):
+    async def test_bearer_401_refreshes_when_daemon_key_is_configured(self):
+        self.reply = lambda r: httpx.Response(401,json={'message':'Unauthorized'})
+        with patch.object(settings, 'api_access_key', 'test-daemon-key'):
+            client = AuthClient()
+            with patch.object(client, 'get_token', return_value='platform-token') as get_token:
+                with self.assertRaises(httpx.HTTPStatusError):
+                    await client.auth_request('GET','https://new-api.genolyx.com/api/sequencing-data/orders/ORDER')
+        self.assertGreaterEqual(get_token.call_count, 2)
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_verbose_logs_request_headers_and_body(self):
+        self.reply = lambda r: httpx.Response(200, json={"body": {"ok": True}})
+        with patch.object(settings, "verbose", True), patch.object(settings, "debug_http", False):
+            with self.assertLogs("app.http_trace", level="INFO") as captured:
+                await auth_client._auth_client.auth_request(
+                    "GET", "https://new-api.genolyx.com/api/orders/ORDER",
+                )
+        text = "\n".join(captured.output)
+        self.assertIn("[Daemon ---------> Portal]", text)
+        self.assertIn("request headers:", text)
+        self.assertIn("Bearer platform-token", text)
+        self.assertIn('"ok": true', text)
+        self.assertIn("\n    \"body\":", text)
+
+    async def test_api_trace_is_silent_without_verbose(self):
+        self.reply = lambda r: httpx.Response(200, json={"body": {}})
+        with patch.object(settings, "verbose", False), patch.object(settings, "debug_http", False):
+            with self.assertNoLogs("app.http_trace", level="INFO"):
+                await auth_client._auth_client.auth_request(
+                    "GET", "https://new-api.genolyx.com/api/orders/ORDER",
+                )
+
+    async def test_daemon_key_401_does_not_attempt_jwt_refresh(self):
         self.reply = lambda r: httpx.Response(401,json={'message':'Unauthorized'})
         with patch.object(settings, 'api_access_key', 'test-daemon-key'):
             client = AuthClient()
             with patch.object(client, 'get_token', side_effect=AssertionError('must not request JWT')):
                 with self.assertRaises(httpx.HTTPStatusError):
-                    await client.auth_request('GET','https://new-api.genolyx.com/api/orders/ORDER')
+                    await client.auth_request('POST','https://new-api.genolyx.com/api/analysis-results/ORDER')
         self.assertEqual(len(self.requests),1)
 
 

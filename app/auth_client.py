@@ -4,10 +4,26 @@ import asyncio
 import logging
 from typing import Dict, Optional
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from .config import settings
+from .http_trace import trace_api_exchange
 
 logger = logging.getLogger(__name__)
+_DAEMON_USER_AGENT = "GX-Daemon/1.0"
+
+
+def _uses_daemon_api_key(method: str, url: str) -> bool:
+    """POST /analysis-results/{orderId} is the only route authorized by the daemon key.
+
+    Order, sequencing, organization, failure, TAR, and PDF calls need a Bearer token.
+    """
+    if not (settings.api_access_key or "").strip():
+        return False
+    if method.upper() != "POST":
+        return False
+    rest = urlparse(url).path.rstrip("/").split("/analysis-results/", 1)
+    return len(rest) == 2 and rest[1] != "" and "/" not in rest[1]
 
 @dataclass
 class TokenInfo:
@@ -87,16 +103,19 @@ class AuthClient:
         
         for attempt in range(max_retries):
             try:
+                login_headers = {"Content-Type": "application/json", "User-Agent": _DAEMON_USER_AGENT}
+                login_body = {
+                    "username": (settings.api_username or "").strip(),
+                    "password": (settings.api_password or "").strip(),
+                }
                 async with httpx.AsyncClient() as client:
                     response = await client.post(
                         (settings.auth_url or "").strip(),
-                        headers={"Content-Type": "application/json"},
-                        json={
-                            "username": (settings.api_username or "").strip(),
-                            "password": (settings.api_password or "").strip()
-                        },
+                        headers=login_headers,
+                        json=login_body,
                         timeout=10.0
                     )
+                    trace_api_exchange("POST", (settings.auth_url or "").strip(), login_headers, login_body, response, direction="Daemon ---------> Portal")
                     response.raise_for_status()
 
                 token_data = response.json()
@@ -172,15 +191,16 @@ class AuthClient:
                 # AWS refresh endpoint 호출
                 refresh_url = f"{settings.platform_api_base}/auth/refresh"
                 
+                refresh_headers = {"Content-Type": "application/json", "User-Agent": _DAEMON_USER_AGENT}
+                refresh_body = {"refreshToken": self._auth_tokens.refresh_token}
                 async with httpx.AsyncClient() as client:
                     response = await client.post(
                         refresh_url,
-                        headers={"Content-Type": "application/json"},
-                        json={
-                            "refreshToken": self._auth_tokens.refresh_token
-                        },
+                        headers=refresh_headers,
+                        json=refresh_body,
                         timeout=10.0
                     )
+                    trace_api_exchange("POST", refresh_url, refresh_headers, refresh_body, response, direction="Daemon ---------> Portal")
                     response.raise_for_status()
 
                 token_data = response.json()
@@ -301,18 +321,17 @@ class AuthClient:
 
         return expires_in or 3600  # 기본값 1시간
 
-    async def _authorization_headers(self) -> Dict[str, str]:
-        key = (settings.api_access_key or "").strip()
-        if key:
-            return {"X-API-KEY": key}
+    async def _authorization_headers(self, method: str, url: str) -> Dict[str, str]:
+        if _uses_daemon_api_key(method, url):
+            return {"X-API-KEY": (settings.api_access_key or "").strip()}
         token = await self.get_token()
         return {"Authorization": f"Bearer {token}"}
 
-    async def get_auth_headers(self) -> Dict[str, str]:
+    async def get_auth_headers(self, method: str = "GET", url: str = "") -> Dict[str, str]:
         return {
-            **await self._authorization_headers(),
+            **await self._authorization_headers(method, url),
             "Content-Type": "application/json",
-            "User-Agent": "GX-Daemon/1.0",
+            "User-Agent": _DAEMON_USER_AGENT,
         }
 
     async def auth_request(self, method: str, url: str, **kwargs) -> httpx.Response:
@@ -330,8 +349,9 @@ class AuthClient:
                 # HTTP 요청 시도
                 response = await self._make_request(method, url, **kwargs)
                 
-                # 401 에러 시 토큰 갱신 후 재시도
-                if response.status_code == 401 and not (settings.api_access_key or "").strip():
+                # Bearer 요청의 401만 토큰 갱신 후 재시도한다.
+                # 데몬 키 요청은 로그인 세션과 무관하다.
+                if response.status_code == 401 and not _uses_daemon_api_key(method, url):
                     logger.info("Received 401, attempting token refresh and retry")
                     
                     # 토큰 갱신 (refreshToken 또는 재로그인)
@@ -391,12 +411,14 @@ class AuthClient:
     async def _make_request(self, method: str, url: str, force_refresh: bool = False, **kwargs) -> httpx.Response:
         """실제 HTTP 요청 수행"""
         headers = dict(kwargs.pop("headers", {}))
-        headers.update(await self._authorization_headers())
+        headers.update(await self._authorization_headers(method, url))
 
         timeout = kwargs.pop("timeout", 10.0)
+        request_body = kwargs.get("json", kwargs.get("content", kwargs.get("data")))
 
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.request(method, url, headers=headers, **kwargs)
+        trace_api_exchange(method, url, headers, request_body, response, direction="Daemon ---------> Portal")
 
         if response.status_code >= 400:
             logger.error(f"[{response.status_code}] Error Response from server: {response.text}")
@@ -406,9 +428,6 @@ class AuthClient:
 
     async def logout(self):
         """세션 종료 및 토큰 무효화"""
-        if (settings.api_access_key or "").strip():
-            self.clear_token()
-            return
         if not self._auth_tokens:
             logger.debug("No active session to logout")
             return
@@ -420,12 +439,18 @@ class AuthClient:
         try:
             logout_url = f"{settings.platform_api_base}/auth/logout"
 
+            logout_headers = {
+                "Authorization": f"Bearer {self._auth_tokens.access_token.token}",
+                "User-Agent": _DAEMON_USER_AGENT,
+            }
+            logout_body = {"refreshToken": self._auth_tokens.refresh_token}
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     logout_url,
-                    headers={"Authorization": f"Bearer {self._auth_tokens.access_token.token}"},
-                    json={"refreshToken": self._auth_tokens.refresh_token},
+                    headers=logout_headers,
+                    json=logout_body,
                 )
+            trace_api_exchange("POST", logout_url, logout_headers, logout_body, response, direction="Daemon ---------> Portal")
 
             if response.status_code == 200:
                 logger.info("Successfully logged out from server")
@@ -472,9 +497,9 @@ async def get_token(force: bool = False) -> str:
     """토큰 획득 (하위 호환성)"""
     return await _auth_client.get_token(force_refresh=force)
 
-async def get_auth_headers() -> Dict[str, str]:
+async def get_auth_headers(method: str = "GET", url: str = "") -> Dict[str, str]:
     """인증 헤더 생성 (하위 호환성)"""
-    return await _auth_client.get_auth_headers()
+    return await _auth_client.get_auth_headers(method, url)
 
 async def auth_request(method: str, url: str, **kwargs) -> httpx.Response:
     """인증 요청 (하위 호환성)"""

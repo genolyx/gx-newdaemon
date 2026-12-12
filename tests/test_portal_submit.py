@@ -32,6 +32,17 @@ class PortalSubmitTests(unittest.TestCase):
     def post(self, path, body):
         return self.client.post(path, json=body, headers=self.headers)
 
+    def test_verbose_inbound_submit_keeps_the_request_body(self):
+        from app.config import settings
+        with patch.object(settings, "verbose", True), patch.object(settings, "debug_http", False):
+            with self.assertLogs("app.http_trace", level="INFO") as captured:
+                response = self.post("/orders/NIPT/TEST_ORDER", self.payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        text = "\n".join(captured.output)
+        self.assertIn("[Portal ---------> Daemon]", text)
+        self.assertIn("patientBirthDate", text)
+        self.assertIn("1990-01-01", text)
+
     def test_nipt_route_without_redundant_body_type(self):
         response = self.post('/orders/NIPT/TEST_ORDER', self.payload)
         self.assertEqual(response.status_code, 200, response.text)

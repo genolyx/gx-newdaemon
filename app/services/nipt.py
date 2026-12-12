@@ -36,6 +36,24 @@ from app.models import Job, OutputFile
 logger = logging.getLogger(__name__)
 
 
+def resolve_nipt_labcode(params: Dict[str, Any]) -> str:
+    """Pipeline labcode is the submit labIdentifier, then NIPT_DEFAULT_LABCODE.
+
+    Portal sends labIdentifier (for example ["cordlife"]). The job stores that
+    list as lab_identifier. An explicit labcode param still wins.
+    """
+    explicit = str((params or {}).get("labcode") or "").strip()
+    if explicit:
+        return explicit
+    raw = (params or {}).get("lab_identifier")
+    values = [raw] if isinstance(raw, str) else list(raw or [])
+    for item in values:
+        text = str(item or "").strip()
+        if text:
+            return text
+    return (settings.nipt_default_labcode or "").strip()
+
+
 def apply_nipt_layout_directories(job: Job) -> bool:
     """Normalise job.fastq_dir / analysis_dir / output_dir / log_dir to the
     current gx-nipt root layout. Called from queue_manager on enqueue /
@@ -194,7 +212,7 @@ class NIPTPlugin(ServicePlugin):
             "--order-id", oid,
             "--work-dir", wk,
             "--root-dir", root,
-            "--labcode", (params.get("labcode") or settings.nipt_default_labcode or "").strip(),
+            "--labcode", resolve_nipt_labcode(params),
         ]
 
         # Reference data root: forward to the wrapper so it can bind-mount

@@ -14,6 +14,7 @@ from fastapi import Request
 
 from .config import settings
 from .datetime_kst import KST
+from .http_trace import api_trace_enabled, trace_received_request, trace_sent_response
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +102,9 @@ def setup_logging():
     # httpx 로그 레벨 설정
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
+    if settings.verbose or settings.debug_http:
+        log.info("API verbose logging enabled (outbound request and response headers and bodies)")
+
 
 def setup_middleware(app):
     """HTTP 요청 로깅 미들웨어 (한 줄 요약)"""
@@ -127,10 +131,29 @@ def setup_middleware(app):
         )
 
         should_skip = should_skip_path or should_skip_ua or is_external_root
+        trace_inbound = api_trace_enabled() and not should_skip_path
+        # Read before call_next so Starlette caches the body and replays it downstream.
+        # Reading after the handler runs raises "Stream consumed".
+        request_body = await request.body() if trace_inbound else b""
+        if trace_inbound:
+            trace_received_request(
+                request.method,
+                str(request.url),
+                request.headers,
+                request_body,
+                direction="Portal ---------> Daemon",
+            )
 
         start_time = time.time()
         response = await call_next(request)
         process_time = time.time() - start_time
+
+        if trace_inbound:
+            response_body = await _read_response_body(response)
+            trace_sent_response(
+                _LoggedResponse(response.status_code, response.headers, response_body),
+                direction="Portal ---------> Daemon",
+            )
 
         if not should_skip:
             path_qs = request.url.path
@@ -157,3 +180,23 @@ def setup_middleware(app):
             )
 
         return response
+
+
+class _LoggedResponse:
+    def __init__(self, status_code: int, headers, content: bytes):
+        self.status_code = status_code
+        self.headers = headers
+        self.content = content
+        self.text = content.decode("utf-8", errors="replace")
+
+
+async def _read_response_body(response) -> bytes:
+    """Read the response once, then put the same bytes back for the client."""
+    chunks = [chunk async for chunk in response.body_iterator]
+    body = b"".join(chunks)
+
+    async def replay():
+        yield body
+
+    response.body_iterator = replay()
+    return body

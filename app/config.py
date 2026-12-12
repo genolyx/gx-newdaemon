@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     app_env: str = Field(default="dev", description="Environment: dev, staging, prod")
     app_port: int = Field(default=8000, description="API server port")
     log_level: str = Field(default="INFO", description="Logging level")
+    verbose: bool = Field(default=False, description="Log outbound API request and response headers and bodies")
+    debug_http: bool = Field(default=False, description="Alias of verbose, for DEBUG_HTTP")
 
     # ─── Inbound API protection (optional) ─────────────────
     api_key: Optional[str] = Field(default=None)
