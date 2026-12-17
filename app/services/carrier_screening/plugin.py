@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..base import ServicePlugin
 from ..wes_panels import (
     interpretation_gene_set_for_job,
+    is_full_wes_panel_id,
     should_apply_interpretation_post_filter,
 )
 from ...config import normalize_legacy_carrier_container_path, settings
@@ -419,12 +420,18 @@ class CarrierScreeningPlugin(ServicePlugin):
         # wes_panel_id 는 Submit/Run 단계(strict=True)에서만 필수 — Save(초안) 단계에서는 선택.
         if strict and _carrier_requires_interpretation_panel(params):
             wid = _resolve_carrier_wes_panel_id(params)
-            if not wid:
+            # Platform submit(_platform_submit=True)이면 wes_panel_id 없어도 진행
+            # (CARRIER_DEFAULT_WES_PANEL_ID .env 설정 또는 패널 없이 실행)
+            is_platform = bool((params or {}).get("_platform_submit") or
+                               ((params or {}).get("carrier") or {}).get("_platform_submit"))
+            if not wid and not is_platform:
                 return (
                     False,
                     "wes_panel_id is required: choose a Primary (interpretation) panel. "
                     "The pipeline annotates the full exome/capture; the panel narrows the clinical report.",
                 )
+            if not wid:
+                return True, ""
             from ..wes_panels import get_panel_by_id, resolve_panel_interpretation_genes
 
             panel = get_panel_by_id(wid)
@@ -677,6 +684,48 @@ class CarrierScreeningPlugin(ServicePlugin):
         job.analysis_dir = dirs["analysis"]
         job.output_dir = dirs["output"]
         job.log_dir = dirs["log"]
+
+        # ── BAM CSV simulation mode: parse CSV → extract this sample's BAM ──
+        input_bam_csv = (job.params or {}).get("input_bam_csv", "").strip()
+        if input_bam_csv:
+            if not os.path.isfile(input_bam_csv):
+                raise RuntimeError(
+                    f"[carrier_screening] input_bam_csv not found: {input_bam_csv}"
+                )
+            import csv as _csv
+            bam_from_csv = None
+            sample_key = (job.sample_name or job.order_id or "").strip()
+            try:
+                with open(input_bam_csv, newline="") as _f:
+                    for row in _csv.DictReader(_f):
+                        sid = (row.get("sample_id") or row.get("sample") or "").strip()
+                        if sid == sample_key or not bam_from_csv:
+                            bam_from_csv = (row.get("bam") or "").strip()
+                            if sid == sample_key:
+                                break
+            except Exception as e:
+                raise RuntimeError(
+                    f"[carrier_screening] Failed to read input_bam_csv {input_bam_csv}: {e}"
+                ) from e
+            if not bam_from_csv:
+                raise RuntimeError(
+                    f"[carrier_screening] Sample '{sample_key}' not found in {input_bam_csv}"
+                )
+            accessible = self._daemon_accessible_path(bam_from_csv)
+            if not os.path.isfile(accessible):
+                raise RuntimeError(
+                    f"[carrier_screening] BAM from CSV not found: {bam_from_csv} "
+                    f"(checked: {accessible})"
+                )
+            p = dict(job.params or {})
+            p["input_bam"] = bam_from_csv
+            p.pop("input_bam_csv", None)
+            job.params = p
+            logger.info(
+                "[carrier_screening] BAM CSV simulation mode — sample=%s bam=%s",
+                sample_key, bam_from_csv,
+            )
+            return True
 
         # ── BAM direct input mode: skip FASTQ entirely ──────────────────
         input_bam = (job.params or {}).get("input_bam", "").strip()
@@ -1063,17 +1112,46 @@ class CarrierScreeningPlugin(ServicePlugin):
                     link_path, fq_abs, e,
                 )
 
+    def _capture_panel_record(self, capture_panel_id: str) -> Optional[Dict[str, Any]]:
+        """Portal capture-kit catalog (Twist, Roche HyperExome, …)."""
+        for path in (
+            (os.environ.get("CAPTURE_PANELS_PATH") or "").strip(),
+            "/gx-portal-data/capture_panels.json",
+            "/home/ken/gx-portal/apps/api/data/capture_panels.json",
+        ):
+            if not path or not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+            for row in data.get("panels") or []:
+                if str(row.get("id") or "").strip() == capture_panel_id:
+                    return row
+        return None
+
     def _resolve_capture_panel_bed(self, capture_panel_id: str) -> Optional[str]:
         """
         capture_panel_id → run_analysis.sh 에 넘길 --backbone-bed 절대 경로.
 
         탐색 순서:
-          1. CARRIER_CAPTURE_PANEL_BED_DIR/{capture_panel_id}/targets.bed  (명시적 설정)
-          2. {CARRIER_SCREENING_SCRIPT_DATA_DIR}/data/bed/{capture_panel_id}/targets.bed  (기본)
+          1. Portal capture kit primary_bed
+          2. CARRIER_CAPTURE_PANEL_BED_DIR/{capture_panel_id}/targets.bed  (명시적 설정)
+          3. {CARRIER_SCREENING_SCRIPT_DATA_DIR}/data/bed/{capture_panel_id}/targets.bed  (기본)
 
         반환값은 HOST 경로 (run_analysis.sh 내부 docker run에서 직접 참조).
         존재하지 않으면 None → --panel 폴백.
         """
+        registered = self._capture_panel_record(capture_panel_id) or {}
+        registered_primary = str(registered.get("primary_bed") or "").strip()
+        if registered_primary and os.path.isfile(registered_primary):
+            logger.info(
+                "[carrier_screening] capture panel BED from catalog: panel=%s path=%s",
+                capture_panel_id, registered_primary,
+            )
+            return registered_primary
+
         data_dir = self._run_analysis_data_dir()
         candidates: List[str] = []
 
@@ -1118,6 +1196,7 @@ class CarrierScreeningPlugin(ServicePlugin):
         carrier_params = (job.params or {}).get("carrier") or {}
         capture_panel = (carrier_params.get("capture_panel_id") or "").strip() or "twist-exome2"
         input_bam = (job.params or {}).get("input_bam", "").strip()
+        input_bam_csv = (job.params or {}).get("input_bam_csv", "").strip()
 
         # Prior-reuse Force Run: use the original FASTQ folder directly instead of creating
         # symlinks. The fastq_dir stored on the job points to the prior order's FASTQ tree;
@@ -1141,7 +1220,7 @@ class CarrierScreeningPlugin(ServicePlugin):
         # FASTQ가 예상 위치({data_dir}/fastq/{work}/{order_id}/)에 없으면 심볼릭 링크 생성.
         # 같은 fastq/ 트리 내의 상대 링크이므로 docker DinD 마운트에서도 정상 작동.
         fastq_dir = os.path.join(data_dir, "fastq", work_arg, sample_folder)
-        if not input_bam:
+        if not input_bam and not input_bam_csv:
             self._ensure_fastq_symlinks(job, fastq_dir)
 
             if not os.path.isdir(fastq_dir):
@@ -1159,12 +1238,27 @@ class CarrierScreeningPlugin(ServicePlugin):
             "--data-dir", data_dir,
         ]
 
-        # service-daemon 이 BED 경로를 알면 --backbone-bed 로 직접 전달 (패널 관리 주체 명확화)
-        bed_path = self._resolve_capture_panel_bed(capture_panel)
-        if bed_path:
+        # Primary BED (order backbone_bed) overrides the panel targets.bed.
+        # Capture BED is QC-only and must not replace the calling target.
+        explicit_primary = str((job.params or {}).get("backbone_bed") or "").strip()
+        if explicit_primary:
+            bed_path = explicit_primary
             parts += ["--backbone-bed", bed_path]
         else:
-            parts += ["--panel", capture_panel]
+            bed_path = self._resolve_capture_panel_bed(capture_panel)
+            if bed_path:
+                parts += ["--backbone-bed", bed_path]
+            else:
+                parts += ["--panel", capture_panel]
+
+        capture_bed = str((job.params or {}).get("capture_bed") or "").strip()
+        if not capture_bed:
+            registered = self._capture_panel_record(capture_panel) or {}
+            registered_capture = str(registered.get("capture_bed") or "").strip()
+            if registered_capture and os.path.isfile(registered_capture):
+                capture_bed = registered_capture
+        if capture_bed:
+            parts += ["--capture-bed", capture_bed]
 
         parts += [
             "--aligner", "bwa-mem2",
@@ -1172,14 +1266,23 @@ class CarrierScreeningPlugin(ServicePlugin):
             "--no-skip-vep",
             "--skip-cnv",
         ]
+        # Whole Exome (vcf only) only needs the annotated VCF.
+        wes_pid = (job.params or {}).get("wes_panel_id")
+        if not wes_pid and isinstance((job.params or {}).get("carrier"), dict):
+            wes_pid = (job.params or {})["carrier"].get("wes_panel_id")
+        if (job.service_code or "") == "whole_exome" and is_full_wes_panel_id(str(wes_pid or "")):
+            parts.append("--vcf-only")
 
         is_fresh = bool((job.params or {}).get("_pipeline_fresh"))
         logger.info(
-            "[carrier_screening] _shell_command_run_analysis: order=%s sample=%s panel=%s bed=%s bam=%s fresh=%s",
+            "[carrier_screening] _shell_command_run_analysis: order=%s sample=%s panel=%s bed=%s capture_bed=%s bam=%s bam_csv=%s fresh=%s",
             job.order_id, sample_folder, capture_panel, bed_path or "(--panel fallback)",
-            input_bam or "(FASTQ mode)", is_fresh,
+            capture_bed or "(none)",
+            input_bam or "(none)", input_bam_csv or "(none)", is_fresh,
         )
-        if input_bam:
+        if input_bam_csv:
+            parts += ["--input-bam", input_bam_csv]
+        elif input_bam:
             parts += ["--input-bam", input_bam]
         if is_fresh:
             parts.append("--fresh")
@@ -1187,6 +1290,8 @@ class CarrierScreeningPlugin(ServicePlugin):
             if getattr(settings, "carrier_screening_fresh_append_nf_live_log", True):
                 if "--nf-live-log" not in parts:
                     parts.append("--nf-live-log")
+        elif (job.params or {}).get("_pipeline_no_resume") or getattr(settings, "carrier_no_resume", False):
+            parts.append("--no-resume")
         if (job.params or {}).get("_pipeline_use_ssd"):
             parts.append("--use-ssd")
             sdir = ((job.params or {}).get("_pipeline_scratch_dir") or "").strip()
@@ -1338,7 +1443,6 @@ class CarrierScreeningPlugin(ServicePlugin):
             # Verify FASTQ files actually exist for this sample before attempting a full re-run.
             # Prior-reuse orders reuse another order's VCF and may not have their own FASTQs.
             # Check the sample-name-based fastq path that run_analysis.sh will actually use.
-            from .layout_norm import carrier_run_analysis_work_arg
             work_root = settings.carrier_screening_layout_base
             wk = carrier_run_analysis_work_arg(job)
             leaf = carrier_sequencing_folder(job)
@@ -1449,6 +1553,9 @@ class CarrierScreeningPlugin(ServicePlugin):
             )
             if backbone_bed:
                 params["backbone_bed"] = backbone_bed
+            capture_bed = str((job.params or {}).get("capture_bed") or "").strip()
+            if capture_bed:
+                params["capture_bed"] = capture_bed
             for key in ("pon_tar", "target_bed", "disease_bed", "cnv_bed"):
                 if job.params.get(key):
                     params[key] = job.params[key]
@@ -1634,7 +1741,12 @@ class CarrierScreeningPlugin(ServicePlugin):
 
         hint_raw = (job.params or {}).get("_prior_reuse_main_vcf_hint")
         hint = ""
-        if isinstance(hint_raw, str) and hint_raw.strip():
+        # Force-Fresh must pick VCF from the new run, not a stale prior hint.
+        if (
+            isinstance(hint_raw, str)
+            and hint_raw.strip()
+            and not bool((job.params or {}).get("_pipeline_fresh"))
+        ):
             hint = normalize_legacy_carrier_container_path(hint_raw.strip()) or hint_raw.strip()
         main_vcf: str
         if hint and os.path.isfile(hint):
@@ -2130,10 +2242,14 @@ class CarrierScreeningPlugin(ServicePlugin):
                 wes_pid = job.params["carrier"].get("wes_panel_id")
             wes_plabel = None
             if wes_pid:
-                from ..wes_panels import get_panel_by_id
+                from ..wes_panels import FULL_WES_PANEL_ID, get_panel_by_id, is_full_wes_panel_id
 
-                _wp = get_panel_by_id(str(wes_pid))
-                wes_plabel = (_wp.get("label") if _wp else None) or None
+                if is_full_wes_panel_id(str(wes_pid)):
+                    wes_plabel = "Whole Exome (vcf only)"
+                    wes_pid = FULL_WES_PANEL_ID
+                else:
+                    _wp = get_panel_by_id(str(wes_pid))
+                    wes_plabel = (_wp.get("label") if _wp else None) or None
 
             _ig_set = interpretation_gene_set_for_job(job)
             _post_applied = should_apply_interpretation_post_filter(job) and bool(_ig_set)
@@ -2317,15 +2433,16 @@ class CarrierScreeningPlugin(ServicePlugin):
         patient_info: Optional[Dict] = None,
         partner_info: Optional[Dict] = None,
         languages: Optional[List[str]] = None,
-    ) -> bool:
-        """WeasyPrint 등 동기 작업 — asyncio.to_thread 에서 실행."""
+    ) -> List[str]:
+        """WeasyPrint 등 동기 작업 — asyncio.to_thread 에서 실행. 생성된 파일 경로 목록 반환."""
         try:
+            import glob
             from .report import (
                 CARRIER_PDF_SOLO_KINDS,
                 generate_report_json,
                 generate_report_pdf,
                 carrier_report_template_kind,
-                report_languages_from_order,
+                resolve_report_languages,
                 _carrier_order_flat,
             )
             from .review import extract_qc_summary
@@ -2341,17 +2458,19 @@ class CarrierScreeningPlugin(ServicePlugin):
 
             raw_params = job.params or {}
             kind = carrier_report_template_kind(raw_params)
-            langs = report_languages_from_order(raw_params)
+            languages = resolve_report_languages(
+                order_params=raw_params,
+                request_languages=languages,
+                default=settings.report_language_list,
+            )
             params = _carrier_order_flat(raw_params)
-            if kind is None or langs is None:
+            if kind is None or not languages:
                 raise RuntimeError(
                     "Cannot determine PDF template or languages for this order "
-                    f"({job.order_id}): kind={kind!r}, langs={langs!r}. "
+                    f"({job.order_id}): kind={kind!r}, langs={languages!r}. "
                     "Ensure package_code / wes_panel_id match a supported PDF type (carrier, couples, "
                     "whole exome, proactive, PGx) and report_language is EN, CN, or KO."
                 )
-
-            languages = langs
 
             # Solo PDFs: carrier / exome / proactive / pgx — 파트너 섹션 없음
             # CouplesCarrier: carrier_couples_<lang>.html — patient2_* 또는 폼 partner
@@ -2441,11 +2560,17 @@ class CarrierScreeningPlugin(ServicePlugin):
                     f"denied writing under {output_dir}. See service-daemon logs for the first error above."
                 )
 
+            generated: List[str] = [report_json_path]
+            generated.extend(pdf_paths)
+            for html_path in glob.glob(os.path.join(output_dir, "Report_*.html")):
+                if html_path not in generated:
+                    generated.append(html_path)
+
             logger.info(
                 f"[generate_report] Complete: {output_dir} "
                 f"({len(pdf_paths)} PDF files generated)"
             )
-            return True
+            return generated
 
         except Exception as e:
             logger.error(f"Report generation failed: {e}", exc_info=True)
@@ -2459,7 +2584,7 @@ class CarrierScreeningPlugin(ServicePlugin):
         patient_info: Optional[Dict] = None,
         partner_info: Optional[Dict] = None,
         languages: Optional[List[str]] = None,
-    ) -> bool:
+    ) -> List[str]:
         """
         리뷰어 확정 후 최종 리포트를 생성합니다.
         service-daemon의 /order/{order_id}/report 엔드포인트에서 호출됩니다.

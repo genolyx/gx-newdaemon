@@ -3,6 +3,40 @@
 from app.services.carrier_screening.pgx_report import infer_apoe_diplotype_for_report
 
 
+def _apoe(rs429358: str, rs7412: str):
+    return [
+        {"gene": "APOE", "rsid": "rs429358", "genotype": rs429358, "zygosity": "homozygous"},
+        {"gene": "APOE", "rsid": "rs7412", "genotype": rs7412, "zygosity": "homozygous"},
+    ]
+
+
+def test_infers_common_diplotypes():
+    cases = [
+        ("T/T", "T/T", "ε3/ε3"),
+        ("C/C", "T/T", "ε4/ε4"),
+        ("T/T", "C/C", "ε2/ε2"),
+        ("T/C", "T/T", "ε3/ε4"),
+        ("T/T", "C/T", "ε2/ε3"),
+        ("T/C", "C/T", "ambiguous_both_het"),
+    ]
+    for rs429358, rs7412, expected in cases:
+        result = infer_apoe_diplotype_for_report(
+            _apoe(rs429358, rs7412), None, None
+        )
+        assert result["report_key"] == expected
+
+
+def test_pipeline_diplotype_overrides_inference():
+    result = infer_apoe_diplotype_for_report(
+        [], {"apoe_phasing": {"diplotype": "ε3/ε4"}}, None
+    )
+    assert result["report_key"] == "ε3/ε4"
+    assert result["source"] == "pipeline"
+"""APOE ε2/ε3/ε4 diplotype inference for proactive PDF text."""
+
+from app.services.carrier_screening.pgx_report import infer_apoe_diplotype_for_report
+
+
 def _apoe(r358_gt: str, r412_gt: str):
     return [
         {"gene": "APOE", "rsid": "rs429358", "genotype": r358_gt, "zygosity": "homozygous"},

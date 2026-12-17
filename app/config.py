@@ -57,9 +57,31 @@ class Settings(BaseSettings):
     )
     platform_api_enabled: bool = Field(default=True)
     auth_url: Optional[str] = Field(default=None, description="Authentication endpoint URL")
-    api_access_key: Optional[str] = Field(default=None, description="Outbound platform daemon key (X-API-KEY)")
     api_username: Optional[str] = Field(default=None, description="API login username")
     api_password: Optional[str] = Field(default=None, description="API login password")
+    # APP_ENV=dev outbound calls send this as X-API-KEY instead of logging in.
+    api_access_key: Optional[str] = Field(
+        default=None,
+        description="Dev platform access key (X-API-KEY). Unused when APP_ENV=prod.",
+    )
+    # Fallback service code for Platform API submissions (/analysis/order/{id}/submit).
+    # Gx-Portal sends type="CLIENT" (patient/order classification, not service type).
+    # Set to the service this Portal instance manages:
+    #   nipt             — Gx-Portal (NIPT 전용, 단계 2~3)
+    #   carrier_screening — Carrier portal
+    platform_submit_default_service: str = Field(
+        default="nipt",
+        description="Default service_code for Platform API submit when type field doesn't match any alias.",
+    )
+    # Custom service code alias overrides (comma-separated key:value).
+    # Maps Portal service codes → internal daemon service_code.
+    # Example: PLATFORM_SERVICE_ALIASES=nipt2:nipt,exome2:carrier_screening
+    # Built-in aliases (nipt/nipt2/gx-nipt→nipt, carrier/exome→carrier_screening, etc.)
+    # are always available; this env var extends/overrides them.
+    platform_service_aliases: str = Field(
+        default="",
+        description="Extra portal code → internal service_code mappings (key:value,key:value).",
+    )
 
     # ─── Telegram ──────────────────────────────────────────
     telegram_bot_token: Optional[str] = Field(default=None)
@@ -67,8 +89,28 @@ class Settings(BaseSettings):
     telegram_notify_enabled: bool = Field(default=True)
 
     # ─── Queue / Worker ────────────────────────────────────
-    max_concurrent_jobs: int = Field(default=2)
+    # Legacy global limit — kept for backward compat but per-group limits below take precedence.
+    max_concurrent_jobs: int = Field(default=8)
     queue_poll_interval: int = Field(default=30)
+
+    # Per-service-group concurrency limits.
+    # NIPT is lightweight (small FASTQ, ~30 min); exome-based services are CPU/RAM heavy.
+    #   nipt              : gx-nipt
+    #   exome             : carrier_screening, whole_exome, health_screening
+    #   sgnipt            : sgNIPT (single-gene NIPT, exome-scale but lighter than carrier WES)
+    # Total workers = sum of all groups; set each to match your server spec.
+    max_concurrent_nipt: int = Field(default=4)
+    max_concurrent_exome: int = Field(default=2)
+    max_concurrent_sgnipt: int = Field(default=1)
+
+    # NIPT Priority mode.
+    # When true:
+    #   - Uses PriorityQueue so NIPT jobs are always dequeued before exome/sgnipt.
+    #   - NIPT concurrent limit switches to max_concurrent_nipt_priority (higher).
+    #   - Exome/sgnipt jobs wait in queue until no NIPT jobs are pending.
+    # When false: plain FIFO queue with equal per-group limits (balanced mode).
+    nipt_priority: bool = Field(default=False)
+    max_concurrent_nipt_priority: int = Field(default=8)
 
     # ─── Base Directories ──────────────────────────────────
     base_dir: str = Field(default="/data")
@@ -109,6 +151,10 @@ class Settings(BaseSettings):
     carrier_capture_panel_bed_dir: Optional[str] = Field(default=None)
     carrier_default_backbone_bed: Optional[str] = Field(default=None)
     carrier_default_disease_bed: Optional[str] = Field(default=None)
+    # Platform submit 시 wes_panel_id가 없을 때 사용할 기본 패널 ID (빈 문자열이면 패널 미사용)
+    carrier_default_wes_panel_id: Optional[str] = Field(default=None)
+    # 임시 플래그: true이면 모든 carrier/exome/health 잡을 --no-resume으로 실행 (테스트용)
+    carrier_no_resume: bool = Field(default=False)
 
     # ─── WES Panels ────────────────────────────────────────
     wes_panels_json: Optional[str] = Field(default=None)
@@ -143,6 +189,7 @@ class Settings(BaseSettings):
     curated_variants_db: Optional[str] = Field(default=None)
     disease_db_dir: Optional[str] = Field(default=None)
     disease_gene_json: Optional[str] = Field(default=None)
+    proactive_gene_disease_json: Optional[str] = Field(default=None)
     gene_knowledge_db: Optional[str] = Field(default=None)
     gene_knowledge_db_fallback_path: Optional[str] = Field(default=None)
     gene_knowledge_enrich_on_report: bool = Field(default=True)
@@ -164,6 +211,24 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="")
     gemini_api_key_env_file: Optional[str] = Field(default=None)
     acmg_ai_api_key: str = Field(default="")
+    # Ollama / OpenAI-compatible local LLM
+    ollama_base_url: str = Field(
+        default="http://host.docker.internal:11434/v1",
+        description="OpenAI-compatible base URL for Ollama (container→host)",
+    )
+    ollama_model: str = Field(
+        default="qwen2.5:32b",
+        description="Default Ollama model name",
+    )
+    # Gene knowledge AI provider (overrides gemini when set to 'ollama')
+    gene_knowledge_ai_provider: str = Field(
+        default="gemini",
+        description="AI provider for gene knowledge fetch: 'gemini' or 'ollama'",
+    )
+    gene_knowledge_ai_model: Optional[str] = Field(
+        default=None,
+        description="Model override for gene knowledge AI (falls back to gemini/ollama default)",
+    )
 
     # ─── Literature Search ─────────────────────────────────
     literature_enabled: bool = Field(default=True)
@@ -237,14 +302,40 @@ class Settings(BaseSettings):
     # --gxcnv-reference to the wrapper.
     nipt_gxcnv_model: Optional[str] = Field(default=None)
     nipt_run_wcx: bool = Field(default=True, description="Run WisecondorX inside gx-nipt")
+    nipt_run_wc: bool = Field(default=True, description="Run legacy Wisecondor (WC) inside gx-nipt")
+    # Age fallback (Platform DOB 없을 때)
+    nipt_default_age: Optional[int] = Field(
+        default=None,
+        description="Fallback age when Platform API does not return patientBirth (e.g. 30)",
+    )
+    # Pipeline resource knobs — passed through run_nipt.sh → Nextflow
+    nipt_max_cpus: Optional[int] = Field(default=None, description="Nextflow --max_cpus")
+    nipt_samtools_threads: Optional[int] = Field(default=None, description="samtools thread count")
+    nipt_samtools_memory: Optional[str] = Field(default=None, description="e.g. 6G")
+    nipt_picard_memory: Optional[str] = Field(default=None, description="e.g. 12G")
+    # gxcnv knobs
+    nipt_run_gxcnv: bool = Field(default=True, description="Legacy gx-cnv on/off (--no-gxcnv)")
+    nipt_run_gxcnv1: Optional[bool] = Field(default=None, description="gxcnv1 on/off")
+    nipt_run_gxcnv2: Optional[bool] = Field(default=None, description="gxcnv2 on/off")
+    nipt_no_resume: bool = Field(default=False, description="Force --no-resume for all NIPT jobs (temporary, for fresh re-run testing)")
+    # sgNIPT
+    sgnipt_no_resume: bool = Field(default=False, description="Force --no-resume for all sgNIPT jobs (temporary)")
+    # Portal callback authentication
+    portal_callback_auth_enabled: bool = Field(default=False, description="Login to portal before sending result callbacks")
+    portal_auth_url: Optional[str] = Field(default=None, description="Portal authentication endpoint URL")
+    portal_auth_username: Optional[str] = Field(default=None, description="Portal auth username")
+    portal_auth_password: Optional[str] = Field(default=None, description="Portal auth password")
     nipt_report_engine: str = Field(
         default="pptx",
         description="NIPT report engine: 'pptx' (legacy PPTX→PDF) or 'html' (Jinja2 HTML→WeasyPrint PDF)",
     )
-    nipt_report_template_dir: str = Field(default="/home/ken/gx-daemon/data/templates", alias="REPORT_TEMPLATE_DIR")
+    nipt_report_template_dir: str = Field(
+        default="/home/ken/gx-daemon/data/templates",
+        alias="REPORT_TEMPLATE_DIR",
+    )
     nipt_report_html_template_dir: str = Field(
-        default="/home/ken/gx-daemon/data/nipt_report_html",
-        description="Directory containing GX_Report_Template.html and assets for HTML engine",
+        default="/app/data/templates/Genolyx",
+        description="Genolyx NIPT HTML template (templates/Genolyx/GX_Report_Template.html)",
     )
     nipt_report_sign_dir: str = Field(default="/home/ken/gx-daemon/data/signature", alias="REPORT_SIGNATURE_DIR")
     remove_bam: bool = Field(default=False, description="Remove BAM files after analysis")
@@ -316,8 +407,17 @@ class Settings(BaseSettings):
 
     @property
     def report_temp_dir(self) -> str:
-        """Backward-compat alias for nipt-daemon."""
-        return self.nipt_report_template_dir
+        """NIPT PPTX templates. Prefer the configured dir if it exists."""
+        configured = (self.nipt_report_template_dir or "").strip()
+        candidates = [
+            configured,
+            "/home/ken/gx-daemon/data/templates",
+            "/app/data/templates",
+        ]
+        for path in candidates:
+            if path and os.path.isdir(path):
+                return path
+        return configured or "/home/ken/gx-daemon/data/templates"
 
     @property
     def report_sign_dir(self) -> str:

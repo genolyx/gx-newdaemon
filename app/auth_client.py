@@ -410,13 +410,24 @@ class AuthClient:
 
     async def _make_request(self, method: str, url: str, force_refresh: bool = False, **kwargs) -> httpx.Response:
         """실제 HTTP 요청 수행"""
-        headers = dict(kwargs.pop("headers", {}))
+        headers = dict(kwargs.pop("headers", None) or {})
         headers.update(await self._authorization_headers(method, url))
+        headers.setdefault("User-Agent", _DAEMON_USER_AGENT)
+        # httpx may add Expect for streamed/large bodies. Portal and its
+        # proxies reject 100-continue, so remove it both before and after the
+        # request is built.
+        headers.pop("Expect", None)
 
         timeout = kwargs.pop("timeout", 10.0)
         request_body = kwargs.get("json", kwargs.get("content", kwargs.get("data")))
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async def _strip_expect(request: httpx.Request) -> None:
+            request.headers.pop("Expect", None)
+
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"request": [_strip_expect]},
+        ) as client:
             response = await client.request(method, url, headers=headers, **kwargs)
         trace_api_exchange(method, url, headers, request_body, response, direction="Daemon ---------> Portal")
 

@@ -8,7 +8,6 @@ Merges:
 
 from enum import Enum
 from typing import Optional, Dict, Any, List, Literal
-from datetime import datetime, timezone
 from pydantic import BaseModel, Field, Extra, model_validator
 
 from .datetime_kst import now_kst_iso
@@ -51,17 +50,22 @@ class SequencingMethodType(Enum):
 # ─── Platform-facing Models (from nipt-daemon) ─────────────
 
 class SubmitOrderDto(BaseModel):
-    """POST /analysis/order/{order_id}/submit — Platform submit payload"""
-    patientBirthDate: str
-    sequencingDataMethod: str
-    labIdentifier: List[str]
-    type: str
-    sampleBarcode: Optional[str] = None
+    """POST /analysis/{service_code}/order/{order_id}/submit — Platform submit payload.
 
-    def calculate_age(self) -> int:
-        dob = datetime.fromisoformat(self.patientBirthDate.replace("Z", "+00:00"))
-        today = datetime.now(timezone.utc)
-        return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    모든 서비스 공통 최소 body.
+    - sequencingDataMethod: REMOTE(Platform S3 다운로드) / LOCAL(로컬 디렉토리 탐색)
+    - labIdentifier: Lab별 reference data 선택에 사용 (NIPT 필수, carrier/sgNIPT 무시)
+    - type: 레거시 Cloud/Gx-Portal body 필드 (선택). URL typed submit에서는 무시됨.
+
+    임상 정보(patientBirth, sampleBarcode 등)는 Platform API GET으로 가져오므로 body 불필요.
+    - analysisMode: 생략 또는 "full"은 전체 분석. "algorithm_only"는 NIPT만
+      기존 BAM으로 분석·JSON을 다시 만든다.
+    """
+    sequencingDataMethod: str
+    labIdentifier: List[str] = Field(default_factory=list)
+    # Legacy Cloud Portal / Gx-Portal may send type="CLIENT" | "nipt" | ...
+    type: Optional[str] = None
+    analysisMode: Optional[str] = None
 
     def is_remotedata_client(self) -> bool:
         return self.sequencingDataMethod.lower() == SequencingMethodType.REMOTE.value
@@ -71,12 +75,13 @@ class SubmitOrderDto(BaseModel):
 
 
 class PortalSubmitOrderDto(BaseModel):
-    """Current Portal may supply metadata or let the daemon fetch it by order ID."""
+    """Wire payload for POST /orders/{service_type}/{order_id}."""
+
     patientBirthDate: Optional[str] = None
     sequencingDataMethod: Optional[str] = None
     labIdentifier: Optional[List[str]] = None
     sampleBarcode: Optional[str] = None
-    type: str = ""
+    type: Optional[str] = None
     analysisMode: Literal["full", "algorithm_only"] = "full"
 
 
@@ -91,17 +96,24 @@ class OrderDetailSubmit(BaseModel):
 
 
 class OrderDetailResponse(BaseModel):
-    """GET /api/orders/{orderId} body, with flattened serviceData fields."""
+    """GET /analysis/order/{order_id} response from Platform.
+
+    gx-daemon Portal API는 임상 정보를 serviceData 하위에 중첩하므로,
+    get_order_detail()에서 serviceData 필드를 최상위로 flat merge 후 파싱.
+    """
     id: str
     clientId: Optional[str] = None
     partnerId: Optional[str] = None
+    hospitalId: Optional[str] = None
+    packageId: Optional[str] = None
+    serviceType: Optional[str] = None
     patientName: Optional[str] = None
     patientBirth: Optional[str] = None
     patientGender: Optional[str] = None
     height: Optional[float] = None
     weight: Optional[float] = None
-    gestationalAgeWeeks: Optional[int] = None
-    gestationalAgeDays: Optional[int] = None
+    gestationalAgeWeeks: Optional[int] = Field(None, alias="gaWeeks")
+    gestationalAgeDays: Optional[int] = Field(None, alias="gaDays")
     pregnancyType: Optional[str] = None
     doctor: Optional[str] = None
     sampleSpecimenType: Optional[str] = None
@@ -122,6 +134,8 @@ class OrderDetailResponse(BaseModel):
     hospital: Optional[Dict[str, Any]] = None
     package: Optional[Dict[str, Any]] = None
     pdf: Optional[Dict[str, Any]] = None
+
+    model_config = {"populate_by_name": True}
 
     def get_template_key(self) -> str:
         return self.templateKey or "Default"
@@ -147,8 +161,8 @@ class FullOrder(BaseModel):
     orderId: str
     clientId: str
     sequencingDataMethod: str
-    lab: str
-    age: int
+    lab: Optional[str] = None
+    age: Optional[int] = None
     r1_id: str
     r2_id: str
     r1_path: str
@@ -210,6 +224,10 @@ class OrderSubmitRequest(BaseModel):
     fastq_r1_path: Optional[str] = Field(default=None)
     fastq_r2_path: Optional[str] = Field(default=None)
     params: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    callback_url: Optional[str] = Field(
+        default=None,
+        description="결과 통보를 받을 Portal URL. 미설정 시 PLATFORM_API_BASE 사용 (Gx-Portal 기본값).",
+    )
 
 
 class OrderStatusResponse(BaseModel):
@@ -338,6 +356,10 @@ class Job(BaseModel):
     fastq_r1_path: Optional[str] = None
     fastq_r2_path: Optional[str] = None
     params: Dict[str, Any] = Field(default_factory=dict)
+    # Per-order callback URL for multi-portal support.
+    # When set, result notifications go to this URL instead of settings.platform_api_base.
+    # Omit (or set None) to use the global PLATFORM_API_BASE (backward-compatible).
+    callback_url: Optional[str] = None
     status: OrderStatus = OrderStatus.RECEIVED
     progress: int = 0
     message: str = ""
@@ -425,6 +447,7 @@ class ReportGenerateResponse(BaseModel):
 
 class GeneKnowledgeSaveRequest(BaseModel):
     gene: str = Field(...)
+    lang: str = Field(default="EN")
     function_summary: str = Field(default="")
     disease_association: str = Field(default="")
     disorder: str = Field(default="")
@@ -434,17 +457,79 @@ class GeneKnowledgeSaveRequest(BaseModel):
 
 class VariantKnowledgeSaveRequest(BaseModel):
     variant_key: str = Field(...)
+    lang: str = Field(default="EN")
     variant_notes: str = Field(default="")
 
 
+class QueueSummaryTotals(BaseModel):
+    """Admin Summary — live + today counters."""
+
+    queued: int = 0
+    running: int = 0
+    completed_today: int = 0
+    failed_today: int = 0
+
+
+class QueueSummaryServiceRow(BaseModel):
+    service_code: str
+    display_name: str = ""
+    slot_group: str
+    max_parallel: int = 0
+    running: int = 0
+    queued: int = 0
+    available: int = 0
+    completed_today: int = 0
+    failed_today: int = 0
+
+
+class QueueSummarySlotGroup(BaseModel):
+    group: str
+    max_parallel: int = 0
+    running: int = 0
+    queued: int = 0
+    available: int = 0
+    services: List[str] = Field(default_factory=list)
+
+
 class QueueSummary(BaseModel):
+    """
+    Admin queue summary for Portal Dashboard.
+
+    Cloud Portal / nipt-daemon compatible fields:
+      requested_samples_today, running ("n/max"), queue_waiting,
+      completed_today, failed_today, requested_samples_total,
+      completed_total, failed_total, details{*_list, legacy maps}
+
+    gx-portal also uses: ``totals``, ``services``, ``slot_groups``, ``running_jobs``, ``today``.
+    """
+
+    # ── Cloud Portal / nipt-daemon compatible ─────────────
+    # _today = calendar day (UTC); _total = in-memory cumulative while daemon is up
+    requested_samples_today: int = 0
+    running: Any = 0  # HTTP: "n/max" string (Cloud Portal); internals also keep totals.running
+    max_parallel: int = 0
+    queue_waiting: int = 0
+    completed_today: int = 0
+    failed_today: int = 0
+    requested_samples_total: int = 0
+    completed_total: int = 0
+    failed_total: int = 0
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+    # ── gx-portal Admin schema ────────────────────────────
+    today: str = ""  # YYYY-MM-DD (KST)
+    totals: QueueSummaryTotals = Field(default_factory=QueueSummaryTotals)
+    services: List[QueueSummaryServiceRow] = Field(default_factory=list)
+    slot_groups: List[QueueSummarySlotGroup] = Field(default_factory=list)
+    running_jobs: List[Dict[str, Any]] = Field(default_factory=list)
+
+    # ── Legacy (service-daemon / older Portal) ────────────
     total_queued: int = 0
     total_running: int = 0
     total_completed: int = 0
     total_failed: int = 0
     jobs_by_service: Dict[str, int] = Field(default_factory=dict)
     stats_by_service: Dict[str, Dict[str, int]] = Field(default_factory=dict)
-    running_jobs: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 # Aliases for backward compatibility

@@ -10,9 +10,11 @@ Data flow:
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +26,102 @@ logger = logging.getLogger(__name__)
 
 SGNIPT_PDF_TEMPLATE_STEM = "sgnipt"
 SGNIPT_SUPPORTED_LANGUAGES = ["EN", "KO"]
+SGNIPT_LOGO_FILENAME = "genolyx_logo.png"
+
+# --------------------------------------------------------------------------- #
+# MANE transcript lookup (cached)
+# --------------------------------------------------------------------------- #
+
+_mane_cache: Dict[str, Any] = {}
+
+
+def _get_mane_annotator() -> Optional[Any]:
+    """Return a cached MANEAnnotator instance using the configured MANE GFF path."""
+    try:
+        from app.config import settings
+        mane_gff = getattr(settings, "mane_gff", None) or ""
+    except Exception:
+        mane_gff = ""
+    if not mane_gff:
+        return None
+    if mane_gff not in _mane_cache:
+        try:
+            from .carrier_screening.annotator import MANEAnnotator
+            _mane_cache[mane_gff] = MANEAnnotator(mane_gff)
+        except Exception as exc:
+            logger.warning("[sgnipt_report] MANEAnnotator load failed: %s", exc)
+            _mane_cache[mane_gff] = None
+    return _mane_cache.get(mane_gff)
+
+
+def _build_gene_transcript_list(genes: List[str]) -> List[Dict[str, str]]:
+    """Return [{"gene": str, "transcript": str}] for the PDF gene+transcript table."""
+    mane = _get_mane_annotator()
+    return [
+        {"gene": g, "transcript": mane.lookup(g).get("nm", "") if mane else ""}
+        for g in genes
+    ]
+
+
+def _resolve_sgnipt_template_dir(template_dir: Optional[str] = None) -> Optional[str]:
+    if template_dir and os.path.isdir(template_dir):
+        return template_dir
+    _self_dir = os.path.dirname(os.path.abspath(__file__))
+    for _up in range(5):
+        candidate = os.path.normpath(os.path.join(_self_dir, *[".."] * _up, "data", "report_templates"))
+        if os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, "sgnipt_EN.html")):
+            return candidate
+    return None
+
+
+def _report_logo_src(template_dir: Optional[str] = None) -> str:
+    """Logo for PDF + browser preview (data URI when file is available)."""
+    candidates: List[str] = []
+    try:
+        from app.config import settings
+
+        configured = (getattr(settings, "report_logo_path", None) or "").strip()
+        if configured:
+            candidates.append(configured)
+        tpl_dir = (getattr(settings, "report_template_dir", None) or "").strip()
+        if tpl_dir:
+            candidates.append(os.path.join(tpl_dir, SGNIPT_LOGO_FILENAME))
+    except Exception:
+        pass
+    resolved = _resolve_sgnipt_template_dir(template_dir)
+    if resolved:
+        candidates.append(os.path.join(resolved, SGNIPT_LOGO_FILENAME))
+    candidates.extend([
+        "/home/ken/gx-daemon/data/report_templates/genolyx_logo.png",
+    ])
+    seen = set()
+    for path in candidates:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if os.path.isfile(path):
+            try:
+                with open(path, "rb") as f:
+                    encoded = base64.standard_b64encode(f.read()).decode("ascii")
+                return f"data:image/png;base64,{encoded}"
+            except OSError as e:
+                logger.warning("[sgnipt_report] Could not read logo %s: %s", path, e)
+    if resolved and os.path.isfile(os.path.join(resolved, SGNIPT_LOGO_FILENAME)):
+        return SGNIPT_LOGO_FILENAME
+    return ""
+
+
+def _inline_logo_in_html(html: str, template_dir: Optional[str] = None) -> str:
+    """Replace relative logo path with embedded data URI (preview + PDF)."""
+    logo_src = _report_logo_src(template_dir)
+    if logo_src.startswith("data:"):
+        return html.replace(f'src="{SGNIPT_LOGO_FILENAME}"', f'src="{logo_src}"')
+    return html
+
+
+def _attach_report_logo(report_data: Dict[str, Any], template_dir: Optional[str] = None) -> None:
+    meta = report_data.setdefault("report_metadata", {})
+    meta["logo_src"] = _report_logo_src(template_dir) or SGNIPT_LOGO_FILENAME
 
 _ORIGIN_DISPLAY = {
     "fetal_specific": "Fetal",
@@ -150,6 +248,48 @@ def _enrich_confirmed_variant(
     """
     v = dict(cv)
 
+    # ── HGVSc / HGVSp from VEP sub-object or result.json clinical_findings ────
+    import re as _re_hgvs
+    _strip_tx = _re_hgvs.compile(r'^[A-Z0-9]+[\d._]*:')
+
+    def _norm_hgvs(s: str) -> str:
+        return _strip_tx.sub("", s or "")
+
+    # First, try to back-fill VEP from result.json by matching chrom:pos:ref:alt
+    # (portal may send old reviewData without VEP populated)
+    vep = v.get("vep") or {}
+    if not vep.get("hgvsc"):
+        _chrom = v.get("chrom", "")
+        _pos_raw = v.get("pos")
+        try:
+            _pos = int(_pos_raw)  # portal sends pos as string; result.json uses int
+        except (TypeError, ValueError):
+            _pos = _pos_raw
+        _ref = v.get("ref", "")
+        _alt = v.get("alt", "")
+        for cf in (result_data.get("clinical_findings") or []):
+            if (cf.get("chrom") == _chrom and cf.get("pos") == _pos
+                    and cf.get("ref") == _ref and cf.get("alt") == _alt):
+                cf_vep = cf.get("vep") or {}
+                if cf_vep.get("hgvsc"):
+                    vep = cf_vep
+                    v["vep"] = vep
+                break
+
+    # hgvsc: prefer vep.hgvsc → v.hgvsc; only use if it starts with c./n./g.
+    raw_c = vep.get("hgvsc") or v.get("hgvsc") or ""
+    stripped_c = _norm_hgvs(raw_c)
+    if stripped_c.startswith(("c.", "n.", "g.", "r.")):
+        v["hgvsc"] = stripped_c
+    elif not v.get("hgvsc"):
+        v["hgvsc"] = stripped_c or None
+    # hgvsp: prefer vep.hgvsp → v.hgvsp
+    raw_p = vep.get("hgvsp") or v.get("hgvsp") or ""
+    v["hgvsp"] = _norm_hgvs(raw_p) or None
+    # gene from VEP symbol fallback
+    if vep.get("symbol") and not v.get("gene"):
+        v["gene"] = vep["symbol"]
+
     # Normalise origin display
     raw_origin = (v.get("origin") or "").lower()
     v["origin"] = _ORIGIN_DISPLAY.get(raw_origin, v.get("origin") or "")
@@ -173,6 +313,18 @@ def _enrich_confirmed_variant(
                 v.setdefault("disorder", v.get("disorder") or row.get("disorder") or "")
                 v.setdefault("inheritance", row.get("inheritance") or "")
                 v.setdefault("omim_number", row.get("omim_number") or "")
+                if not (v.get("report_gene_description") or "").strip():
+                    from .carrier_screening.gene_knowledge_db import (
+                        build_localized_gene_description,
+                    )
+                    disorder = (
+                        (v.get("disorder") or v.get("disease") or row.get("disorder") or "")
+                        .strip()
+                        or "Unknown disorder"
+                    )
+                    desc = build_localized_gene_description(gene, disorder, row, "EN")
+                    if desc:
+                        v["report_gene_description"] = desc
         except Exception as e:
             logger.debug("[sgnipt_report] gene_knowledge enrichment failed for %s: %s", gene, e)
 
@@ -262,11 +414,27 @@ def _extract_genes_evaluated(result_data: Dict[str, Any]) -> List[str]:
             gene = _extract_gene_from_target_name(tn)
         if gene:
             genes.add(gene)
-    # Check gene_coverage_validation keys
+    # Extract actual gene symbols from gene_coverage_validation
+    # Use the gene lists (not metadata keys) from this dict
     gcv = result_data.get("gene_coverage_validation") or {}
-    for g in gcv.keys():
-        if g:
-            genes.add(g.strip().upper())
+    for key in ("genes_covered_by_panel", "extra_genes", "missing_genes"):
+        val = gcv.get(key)
+        if isinstance(val, list):
+            for g in val:
+                s = str(g).strip().upper()
+                if s and re.match(r'^[A-Z][A-Z0-9\-]{0,30}$', s):
+                    genes.add(s)
+        elif isinstance(val, str) and val.strip().startswith('['):
+            # Stringified Python list: "['GENE1', 'GENE2', ...]"
+            import ast
+            try:
+                items = ast.literal_eval(val)
+                for g in (items if isinstance(items, list) else []):
+                    s = str(g).strip().upper()
+                    if s and re.match(r'^[A-Z][A-Z0-9\-]{0,30}$', s):
+                        genes.add(s)
+            except Exception:
+                pass
     return sorted(genes)
 
 
@@ -353,6 +521,7 @@ def generate_sgnipt_report_json(
     report_data = {
         "report_metadata": {
             "order_id": order_id,
+            "sample_name": sample_name,
             "report_date": now_str,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "hospital": pi.get("hospital") or ri.get("hospital") or "",
@@ -377,6 +546,9 @@ def generate_sgnipt_report_json(
         "upd": _build_upd_data(result_data),
         "qc": _build_qc(result_data),
         "genes_evaluated": _extract_genes_evaluated(result_data),
+        "genes_evaluated_with_transcripts": _build_gene_transcript_list(
+            _extract_genes_evaluated(result_data)
+        ),
         "variant_analysis_summary": result_data.get("variant_analysis_summary") or {},
         # dark_genes populated later from result.json sibling if present
         "dark_genes": None,
@@ -386,6 +558,8 @@ def generate_sgnipt_report_json(
     dg = result_data.get("dark_genes")
     if dg:
         report_data["dark_genes"] = dg
+
+    _attach_report_logo(report_data)
 
     out_path = os.path.join(output_dir, "report.json")
     tmp_path = out_path + ".tmp"
@@ -425,20 +599,17 @@ def generate_sgnipt_report_pdf(
     candidates: List[str] = []
     if template_dir:
         candidates.append(template_dir)
-    # Bundled templates: <repo_root>/data/report_templates
-    _self_dir = os.path.dirname(os.path.abspath(__file__))
-    for _up in range(5):
-        candidate = os.path.join(_self_dir, *[".."] * _up, "data", "report_templates")
-        candidate = os.path.normpath(candidate)
-        if os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, "sgnipt_EN.html")):
-            candidates.append(candidate)
-            break
+    resolved_template_dir = _resolve_sgnipt_template_dir(template_dir)
+    if resolved_template_dir:
+        candidates.append(resolved_template_dir)
 
-    resolved_template_dir: Optional[str] = None
+    resolved_template_dir = None
     for c in candidates:
         if os.path.isdir(c):
             resolved_template_dir = c
             break
+
+    _attach_report_logo(report_data, resolved_template_dir)
 
     try:
         from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -470,6 +641,7 @@ def generate_sgnipt_report_pdf(
                     env.filters["safe"] = lambda x: x  # allow |safe in template
                     tpl = env.get_template(tpl_name)
                     tpl_html = tpl.render(data=report_data)
+                    tpl_html = _inline_logo_in_html(tpl_html, resolved_template_dir)
                 except Exception as e:
                     logger.error("[sgnipt_report] Jinja2 render failed for %s: %s", tpl_path, e)
 
@@ -477,7 +649,9 @@ def generate_sgnipt_report_pdf(
             logger.error("[sgnipt_report] Template %s not found in %s", tpl_name, resolved_template_dir)
             continue
 
-        pdf_name = f"report_{lang_up}.pdf"
+        _meta = report_data.get("report_metadata") or {}
+        _oid = re.sub(r'[^\w\-]', '_', _meta.get("order_id") or 'order')
+        pdf_name = f"Report_{_oid}_{lang_up}.pdf"
         pdf_path = os.path.join(output_dir, pdf_name)
         try:
             base_url = resolved_template_dir or output_dir
@@ -512,15 +686,12 @@ def render_sgnipt_preview_html(
     resolved_template_dir: Optional[str] = template_dir
 
     if not resolved_template_dir:
-        _self_dir = os.path.dirname(os.path.abspath(__file__))
-        for _up in range(5):
-            candidate = os.path.normpath(os.path.join(_self_dir, *[".."] * _up, "data", "report_templates"))
-            if os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, tpl_name)):
-                resolved_template_dir = candidate
-                break
+        resolved_template_dir = _resolve_sgnipt_template_dir()
 
     if not resolved_template_dir or not os.path.isfile(os.path.join(resolved_template_dir, tpl_name)):
         raise FileNotFoundError(f"sgNIPT template not found: {tpl_name} (searched: {resolved_template_dir})")
+
+    _attach_report_logo(report_data, resolved_template_dir)
 
     from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -529,4 +700,5 @@ def render_sgnipt_preview_html(
         autoescape=select_autoescape(["html"]),
     )
     tpl = env.get_template(tpl_name)
-    return tpl.render(data=report_data)
+    html = tpl.render(data=report_data)
+    return _inline_logo_in_html(html, resolved_template_dir)

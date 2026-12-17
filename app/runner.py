@@ -56,6 +56,61 @@ def _read_log_tail(path: str, max_chars: int = 4000) -> str:
         return ""
 
 
+def _extract_pipeline_fail_reason(job: Job) -> str:
+    """Prefer run_nipt.sh Reason / FAIL_REASON over a bare exit code.
+
+    Sources (first hit wins):
+      1. ``{output_dir}/{order_id}.failed`` ``Reason:`` line
+      2. ``FAIL_REASON=`` in pipeline.log (tail)
+      3. last ``FAILED`` progress line message
+    """
+    oid = (job.order_id or "").strip()
+    out = job.output_dir or ""
+    if oid and out:
+        failed_path = os.path.join(out, f"{oid}.failed")
+        if os.path.isfile(failed_path):
+            try:
+                with open(failed_path, "r", errors="replace") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if s.lower().startswith("reason:"):
+                            reason = s.split(":", 1)[1].strip()
+                            if reason:
+                                return reason
+            except OSError:
+                pass
+
+    log_tail = _read_log_tail(_pipeline_log_path(job), 12000)
+    if log_tail:
+        for line in reversed(log_tail.splitlines()):
+            if "FAIL_REASON=" in line:
+                return line.split("FAIL_REASON=", 1)[1].strip()
+
+    if oid and out:
+        progress_path = os.path.join(out, f"{oid}_progress.txt")
+        if os.path.isfile(progress_path):
+            try:
+                with open(progress_path, "r", errors="replace") as fh:
+                    lines = fh.readlines()
+                for line in reversed(lines):
+                    # run_nipt: '[ts] FAILED      reason'
+                    bracket = line.find("]")
+                    if bracket < 0:
+                        continue
+                    after = line[bracket + 1 :].strip()
+                    if not after.upper().startswith("FAILED"):
+                        continue
+                    rest = after[6:].strip()
+                    if rest.startswith("(") and ")" in rest:
+                        rest = rest.split(")", 1)[1].strip()
+                    if rest:
+                        return rest
+                    break
+            except OSError:
+                pass
+    return ""
+
+
 class PipelineRunner:
     """
     범용 파이프라인 실행기.
@@ -141,13 +196,24 @@ class PipelineRunner:
                         continue
                     job = get_task.result()
 
-                # 실행 슬롯 획득
-                await self._queue_manager.acquire_slot()
+                # 서비스 그룹별 슬롯 획득 — 슬롯이 없으면 재큐잉해 다른 서비스 HOL 블로킹 방지.
+                # 같은 잡의 대기는 한 번만 로그하고, 이후 재시도는 조용히 1초 간격으로 돈다.
+                acquired = await self._queue_manager.try_acquire_slot(job.service_code)
+                if not acquired:
+                    first_wait = job.message != "Waiting for service slot"
+                    await self._queue_manager.requeue_for_slot(job)
+                    if first_wait:
+                        logger.info(
+                            "Waiting for slot: %s [%s]",
+                            job.order_id, job.service_code,
+                        )
+                    await asyncio.sleep(1.0)
+                    continue
 
                 try:
                     await self._execute_job(job, worker_id)
                 finally:
-                    self._queue_manager.release_slot()
+                    self._queue_manager.release_slot(job.service_code)
 
             except asyncio.CancelledError:
                 break
@@ -175,7 +241,8 @@ class PipelineRunner:
             logger.error(error_msg)
             await self._queue_manager.mark_failed(job, error_msg)
             await self._platform_client.notify_analysis_failed(
-                job.order_id, job.service_code, error_msg
+                job.order_id, job.service_code, error_msg,
+                callback_url=job.callback_url,
             )
             schedule_order_telegram("failed", job)
             return
@@ -237,6 +304,11 @@ class PipelineRunner:
                     tail = _read_log_tail(_pipeline_log_path(job), 6000).strip()
                     if tail:
                         hint += "\n\n--- pipeline.log (tail) ---\n" + tail
+                reason = _extract_pipeline_fail_reason(job)
+                if reason:
+                    raise RuntimeError(
+                        f"Pipeline exited with code {exit_code}: {reason}{hint}"
+                    )
                 raise RuntimeError(
                     f"Pipeline exited with code {exit_code}{hint}"
                 )
@@ -285,26 +357,61 @@ class PipelineRunner:
 
             await self._update_status(job, OrderStatus.UPLOADING, 95, "Uploading results...")
             output_files = await plugin.get_output_files(job)
+            upload_warning = ""
 
             if output_files:
                 upload_results = await self._platform_client.upload_all_outputs(
-                    job.order_id, job.service_code, output_files
+                    job.order_id, job.service_code, output_files,
+                    callback_url=job.callback_url,
                 )
-                
-                # 업로드 실패 확인
-                failed_uploads = [
-                    ft for ft, r in upload_results.items()
-                    if r.status == NotificationStatus.FAILED
-                ]
-                if failed_uploads:
-                    logger.warning(
-                        f"[{job.service_code}] Some uploads failed: {failed_uploads}"
+
+                # Large analysis archives often time out at Cloudflare (524 ~100s).
+                # Do not fail the whole order for optional archive types — Portal still
+                # gets result JSON via notify_analysis_result.
+                _SOFT_UPLOAD_TYPES = frozenset({"tar", "output_tar"})
+                hard_failed = []
+                soft_failed = []
+                for ft, r in upload_results.items():
+                    if r.status != NotificationStatus.FAILED:
+                        continue
+                    if ft.lower() in _SOFT_UPLOAD_TYPES:
+                        soft_failed.append(ft)
+                    else:
+                        hard_failed.append(ft)
+
+                if soft_failed:
+                    upload_warning = f"Archive upload failed (analysis OK): {', '.join(soft_failed)}"
+                    logger.error(
+                        "[%s] %s — marking COMPLETED anyway (Cloudflare/origin timeout is common for large tar)",
+                        job.service_code,
+                        upload_warning,
                     )
+                if hard_failed:
+                    error_msg = f"Upload failed for: {', '.join(hard_failed)}"
+                    logger.error("[%s] %s", job.service_code, error_msg)
+                    raise RuntimeError(error_msg)
 
             # ── Step 6: 완료 알림 ──
-            await self._update_status(job, OrderStatus.COMPLETED, 100, "Analysis completed")
+            done_msg = "Analysis completed"
+            if upload_warning:
+                done_msg = f"Analysis completed ({upload_warning})"
+            await self._update_status(job, OrderStatus.COMPLETED, 100, done_msg)
+
+            # 결과 JSON 읽기 (Portal이 full result data를 기대)
+            result_data = None
+            result_json_path = os.path.join(job.output_dir or "", f"{job.order_id}.json")
+            if os.path.isfile(result_json_path):
+                try:
+                    import json as _json
+                    with open(result_json_path, "r", encoding="utf-8") as _f:
+                        result_data = _json.load(_f)
+                except Exception as _e:
+                    logger.warning(f"[{job.service_code}] Could not read result JSON {result_json_path}: {_e}")
+
             await self._platform_client.notify_analysis_result(
-                job.order_id, job.service_code, success=True
+                job.order_id, job.service_code, success=True,
+                callback_url=job.callback_url,
+                result_data=result_data,
             )
             await self._queue_manager.mark_completed(job)
             schedule_order_telegram("completed", job)
@@ -330,7 +437,8 @@ class PipelineRunner:
                 )
                 await self._queue_manager.mark_failed(job, error_msg)
                 await self._platform_client.notify_analysis_failed(
-                    job.order_id, job.service_code, error_msg
+                    job.order_id, job.service_code, error_msg,
+                    callback_url=job.callback_url,
                 )
                 schedule_order_telegram("failed", job)
                 await plugin.on_job_failed(job, error_msg)
@@ -370,8 +478,9 @@ class PipelineRunner:
                 carrier_run_analysis_work_arg(job),
                 carrier_sequencing_folder(job),
             )
-        else:
-            os.makedirs(log_dir, exist_ok=True)
+        # job.log_dir can differ from the FASTQ work segment used above
+        # (portal work_dir 2610 vs fastq/2609/...). Always create the file we open.
+        os.makedirs(log_dir, exist_ok=True)
         
         logger.info(f"[{job.service_code}] Running pipeline, log: {log_file}")
 
@@ -382,6 +491,8 @@ class PipelineRunner:
                 cwd = plugin_cwd
 
         logger.info(f"[{job.service_code}] Pipeline cwd: {cwd}")
+        if cwd:
+            os.makedirs(cwd, exist_ok=True)
 
         log_f = open(log_file, "w")
         try:
@@ -525,7 +636,8 @@ class PipelineRunner:
         try:
             await self._platform_client.update_order_status(
                 job.order_id, job.service_code,
-                status.value, progress, message
+                status.value, progress, message,
+                callback_url=job.callback_url,
             )
         except Exception as e:
             logger.warning(

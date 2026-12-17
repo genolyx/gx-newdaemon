@@ -8,11 +8,8 @@ Merges:
 
 import os
 import re
-import json
 import logging
 from typing import Optional, Dict, Any, List, Tuple
-from urllib.parse import urljoin
-
 import httpx
 
 from .config import settings
@@ -21,7 +18,7 @@ from .models import (
     OrderDetailResponse, OrderDetailSubmit, SequencingRecord, FullOrder, SubmitOrderDto,
     ClientDetailResponse, PartnerClientResponse,
 )
-from .auth_client import auth_request, get_auth_headers
+from .auth_client import auth_request
 from .http_trace import trace_api_exchange
 
 logger = logging.getLogger(__name__)
@@ -36,6 +33,10 @@ async def get_order_detail(order_id: str) -> OrderDetailResponse:
     data = resp.json()["body"]
     # Patient/report fields now live in the service-specific serviceData object.
     data = {**(data.get("serviceData") or {}), **data}
+    if data.get("patientBirthDate") and not data.get("patientBirth"):
+        data["patientBirth"] = data["patientBirthDate"]
+    if data.get("sampleId") and not data.get("sampleBarcode"):
+        data["sampleBarcode"] = data["sampleId"]
     if data.get("hospitalName") and not data.get("hospital"):
         data["hospital"] = {"name": data["hospitalName"]}
     return OrderDetailResponse(**data)
@@ -52,30 +53,44 @@ async def get_order_sequencing_data(order_id: str) -> List[SequencingRecord]:
     ) for r in records]
 
 
+def _read_pair_key(filename: str) -> Tuple[Optional[int], Optional[str]]:
+    """Return read number and a mate-independent filename key."""
+    for pattern in (
+        re.compile(r"(^|[_.-])R([12])(?=[_.-])", re.IGNORECASE),
+        re.compile(r"_([12])(?=\.(?:fastq|fq)\.gz$)", re.IGNORECASE),
+    ):
+        match = pattern.search(filename)
+        if match:
+            read_group = 2 if pattern.groups == 2 else 1
+            read = int(match.group(read_group))
+            start, end = match.span(read_group)
+            return read, (filename[:start] + "{READ}" + filename[end:]).lower()
+    return None, None
+
+
 def _pair_sequencing_records(records: List[SequencingRecord]) -> Tuple[SequencingRecord, SequencingRecord]:
     """Match R1/R2 by filename. The platform list order is not a read order."""
-    patterns = (
-        (re.compile(r"_R1[_.]", re.IGNORECASE), re.compile(r"_R2[_.]", re.IGNORECASE)),
-        (re.compile(r"_1\.(fastq|fq)\.gz$", re.IGNORECASE), re.compile(r"_2\.(fastq|fq)\.gz$", re.IGNORECASE)),
-    )
-    r1 = r2 = None
-    for r1_pattern, r2_pattern in patterns:
-        for record in records:
-            name = record.asset.filename or record.asset.path or ""
-            if r1 is None and r1_pattern.search(name):
-                r1 = record
-            elif r2 is None and r2_pattern.search(name):
-                r2 = record
-        if r1 and r2:
-            return r1, r2
+    pairs: Dict[str, Dict[int, SequencingRecord]] = {}
+    for record in records:
+        name = record.asset.filename or record.asset.path or ""
+        read, key = _read_pair_key(name)
+        if read and key:
+            pair = pairs.setdefault(key, {})
+            pair.setdefault(read, record)
+            if 1 in pair and 2 in pair:
+                return pair[1], pair[2]
     names = [record.asset.filename for record in records]
     raise RuntimeError("Could not pair R1/R2 FASTQ files: " + ", ".join(names))
 
 
 async def resolve_portal_submit(order_id: str, service_type: str, payload: dict) -> SubmitOrderDto:
-    """Resolve omitted metadata from documented order/organization APIs."""
+    """Adapt the Portal wire payload to the baseline daemon submit DTO.
+
+    Clinical fields are intentionally not part of the returned DTO. The shared
+    enqueue path fetches the complete order later, before preparing the job.
+    """
     data = dict(payload)
-    required = ("patientBirthDate", "sequencingDataMethod", "labIdentifier")
+    required = ("sequencingDataMethod", "labIdentifier")
     if any(data.get(key) is None for key in required):
         if not (settings.api_username or "").strip() or not (settings.api_password or "").strip():
             raise RuntimeError("Configure API_USERNAME and API_PASSWORD to resolve order metadata")
@@ -84,10 +99,6 @@ async def resolve_portal_submit(order_id: str, service_type: str, payload: dict)
         fields = order.get("serviceData") or {}
         if not isinstance(fields, dict):
             raise ValueError("Order serviceData must be an object")
-        if data.get("patientBirthDate") is None:
-            data["patientBirthDate"] = fields.get("patientBirthDate") or fields.get("patientBirth")
-        if data.get("sampleBarcode") is None:
-            data["sampleBarcode"] = fields.get("sampleBarcode") or order.get("sampleId")
         if data.get("labIdentifier") is None:
             data["labIdentifier"] = fields.get("labIdentifier")
         if data.get("sequencingDataMethod") is None:
@@ -111,25 +122,27 @@ async def resolve_portal_submit(order_id: str, service_type: str, payload: dict)
         raise ValueError("Order metadata is missing: " + ", ".join(missing))
     if data["sequencingDataMethod"].lower() not in {"remote", "local"}:
         raise ValueError("sequencingDataMethod must be REMOTE or LOCAL")
-    data["type"] = service_type
-    result = SubmitOrderDto(**data)
-    result.calculate_age()  # Reject invalid dates before scheduling any background work.
-    return result
+    return SubmitOrderDto(
+        sequencingDataMethod=data["sequencingDataMethod"],
+        labIdentifier=data["labIdentifier"],
+        type=service_type,
+        analysisMode=data.get("analysisMode"),
+    )
 
 
 def extract_work_dir(order_id: str) -> str:
-    """order_id에서 work_dir 추출 (GNCI25060001 → 2506)"""
-    if len(order_id) >= 12:
-        if order_id.startswith("GN"):
-            return order_id[4:8]
-        elif order_id.startswith("DGN"):
-            return order_id[5:9]
+    """Extract YYMM from an order ID with a variable-length Portal prefix."""
+    match = re.search(r"(\d{4})\d{4}$", order_id)
+    if match:
+        return match.group(1)
     return order_id
 
 
-async def download_fastqs(order: FullOrder) -> Tuple[str, str]:
+async def download_fastqs(
+    order: FullOrder, fastq_base: Optional[str] = None
+) -> Tuple[str, str]:
     work_dir = extract_work_dir(order.orderId)
-    local_dir = os.path.join(settings.fastq_base_dir, work_dir, order.orderId)
+    local_dir = os.path.join(fastq_base or settings.fastq_base_dir, work_dir, order.orderId)
     os.makedirs(local_dir, exist_ok=True)
     local_r1 = await _download_single_fastq(order.r1_id, order.r1_path, local_dir)
     local_r2 = await _download_single_fastq(order.r2_id, order.r2_path, local_dir)
@@ -141,7 +154,7 @@ async def _download_single_fastq(file_id: str, file_path: str, local_dir: str) -
     resp = await auth_request("GET", url)
     resp.raise_for_status()
     file_url = resp.json()["body"]["url"]
-    logger.info(f"Downloading FASTQ from S3: {file_url[:80]}...")
+    logger.info("Downloading FASTQ from storage: %s", os.path.basename(file_path))
     async with httpx.AsyncClient() as client:
         file_resp = await client.get(file_url, timeout=600.0)
         trace_api_exchange("GET", file_url, {}, None, file_resp, direction="Daemon ---------> Storage")
@@ -153,28 +166,55 @@ async def _download_single_fastq(file_id: str, file_path: str, local_dir: str) -
     return local_path
 
 
-async def check_local_fastq_exist(order_id: str, dto: SubmitOrderDto) -> bool:
+def _pick_r1_r2(
+    files: List[str], order_id: str, barcode: str = ""
+) -> Tuple[Optional[str], Optional[str]]:
+    """Select a read pair by filename, never by directory/list order."""
+    candidates = [
+        filename for filename in files
+        if filename.startswith(order_id) or (barcode and filename.startswith(barcode))
+    ] or files
+    pairs: Dict[str, Dict[int, str]] = {}
+    for filename in candidates:
+        read, key = _read_pair_key(filename)
+        if read and key:
+            pair = pairs.setdefault(key, {})
+            pair.setdefault(read, filename)
+            if 1 in pair and 2 in pair:
+                return pair[1], pair[2]
+    return None, None
+
+
+async def check_local_fastq_exist(
+    order_id: str,
+    dto: SubmitOrderDto,
+    fastq_base: Optional[str] = None,
+    sample_barcode: Optional[str] = None,
+) -> bool:
     try:
         work_dir = extract_work_dir(order_id)
-        fastq_dir = os.path.join(settings.fastq_base_dir, work_dir, order_id)
+        fastq_dir = os.path.join(
+            fastq_base or settings.fastq_base_dir, work_dir, order_id
+        )
         if not os.path.isdir(fastq_dir):
             return False
         files = sorted(f for f in os.listdir(fastq_dir) if f.endswith(".fastq.gz"))
         if len(files) < 2:
             return False
-        sample_barcode = dto.sampleBarcode.strip() if dto.sampleBarcode else ""
-        valid_files = [
-            f for f in files
-            if f.startswith(order_id) or (sample_barcode and f.startswith(sample_barcode))
-        ]
-        return len(valid_files) >= 2
+        barcode = (sample_barcode or "").strip()
+        r1, r2 = _pick_r1_r2(files, order_id, barcode)
+        return r1 is not None and r2 is not None
     except Exception as e:
         logger.warning(f"check_local_fastq_exist error for {order_id}: {e}")
         return False
 
 
 async def handle_download_fastq_order(
-    order_id: str, dto: SubmitOrderDto, patient_age: int, lab_identifiers: List[str]
+    order_id: str,
+    dto: SubmitOrderDto,
+    patient_age: int,
+    lab_identifiers: List[str],
+    fastq_base: Optional[str] = None,
 ) -> FullOrder:
     seqs = await get_order_sequencing_data(order_id)
     if len(seqs) < 2:
@@ -196,17 +236,24 @@ async def handle_download_fastq_order(
         r1_path=r1.asset.path,
         r2_path=r2.asset.path,
     )
-    local_r1, local_r2 = await download_fastqs(order)
+    local_r1, local_r2 = await download_fastqs(order, fastq_base=fastq_base)
     order.r1_path = local_r1
     order.r2_path = local_r2
     return order
 
 
 async def handle_local_fastq_order(
-    order_id: str, dto: SubmitOrderDto, patient_age: int, lab_identifiers: List[str]
+    order_id: str,
+    dto: SubmitOrderDto,
+    patient_age: int,
+    lab_identifiers: List[str],
+    fastq_base: Optional[str] = None,
+    sample_barcode: Optional[str] = None,
 ) -> FullOrder:
     work_dir = extract_work_dir(order_id)
-    fastq_dir = os.path.join(settings.fastq_base_dir, work_dir, order_id)
+    fastq_dir = os.path.join(
+        fastq_base or settings.fastq_base_dir, work_dir, order_id
+    )
     if not os.path.isdir(fastq_dir):
         error_msg = f"Local FASTQ directory not found: {fastq_dir}"
         await notify_platform_failure(order_id, error_msg)
@@ -218,18 +265,15 @@ async def handle_local_fastq_order(
         await notify_platform_failure(order_id, "Insufficient sequencing data")
         raise RuntimeError(error_msg)
 
-    sample_barcode = dto.sampleBarcode.strip() if dto.sampleBarcode else None
-    valid_files = [
-        f for f in files
-        if f.startswith(order_id) or (sample_barcode and f.startswith(sample_barcode))
-    ]
-    if len(valid_files) < 2:
-        error_msg = f"Not enough valid FASTQ files ({len(valid_files)} of {len(files)})"
+    barcode = (sample_barcode or "").strip()
+    r1_name, r2_name = _pick_r1_r2(files, order_id, barcode)
+    if not r1_name or not r2_name:
+        error_msg = f"Could not identify R1/R2 FASTQ pair in {fastq_dir}"
         await notify_platform_failure(order_id, "Insufficient sequencing data")
         raise RuntimeError(error_msg)
 
-    r1_path = os.path.join(fastq_dir, valid_files[0])
-    r2_path = os.path.join(fastq_dir, valid_files[1])
+    r1_path = os.path.join(fastq_dir, r1_name)
+    r2_path = os.path.join(fastq_dir, r2_name)
     lab_name = lab_identifiers[0] if lab_identifiers else "default"
 
     return FullOrder(
@@ -245,17 +289,35 @@ async def handle_local_fastq_order(
     )
 
 
-async def fetch_full_order(order_id: str, od: OrderDetailSubmit, dto: SubmitOrderDto) -> FullOrder:
-    patient_age = od.age if od.age is not None else dto.calculate_age()
+async def fetch_full_order(
+    order_id: str,
+    od: OrderDetailSubmit,
+    dto: SubmitOrderDto,
+    fastq_base: Optional[str] = None,
+    sample_barcode: Optional[str] = None,
+) -> FullOrder:
+    patient_age = od.age
     lab_identifiers = od.labIdentifier if od.labIdentifier else dto.labIdentifier
+    barcode = sample_barcode if sample_barcode is not None else od.sampleBarcode
 
     if dto.is_remotedata_client():
-        if await check_local_fastq_exist(order_id, dto):
-            return await handle_local_fastq_order(order_id, dto, patient_age, lab_identifiers)
+        if await check_local_fastq_exist(
+            order_id, dto, fastq_base=fastq_base, sample_barcode=barcode
+        ):
+            return await handle_local_fastq_order(
+                order_id, dto, patient_age, lab_identifiers,
+                fastq_base=fastq_base, sample_barcode=barcode,
+            )
         else:
-            return await handle_download_fastq_order(order_id, dto, patient_age, lab_identifiers)
+            return await handle_download_fastq_order(
+                order_id, dto, patient_age, lab_identifiers,
+                fastq_base=fastq_base,
+            )
     elif dto.is_localdata_client():
-        return await handle_local_fastq_order(order_id, dto, patient_age, lab_identifiers)
+        return await handle_local_fastq_order(
+            order_id, dto, patient_age, lab_identifiers,
+            fastq_base=fastq_base, sample_barcode=barcode,
+        )
     else:
         raise RuntimeError(f"Unknown sequencingDataMethod: {dto.sequencingDataMethod}")
 
@@ -326,25 +388,37 @@ class PlatformClient:
     def __init__(self):
         self.base_url = settings.platform_api_base.rstrip("/")
 
+    def _resolve_base(self, callback_url: Optional[str] = None) -> str:
+        return (callback_url or self.base_url).rstrip("/")
+
     @staticmethod
     def _skipped(msg: str = "Platform API disabled") -> NotificationResult:
         return NotificationResult(status=NotificationStatus.SKIPPED, message=msg)
 
     async def update_order_status(
-        self, order_id: str, service_code: str, status: str, progress: int = 0, message: str = ""
+        self, order_id: str, service_code: str, status: str, progress: int = 0,
+        message: str = "", callback_url: Optional[str] = None,
     ) -> NotificationResult:
         # The new OpenAPI has no daemon progress/status mutation endpoint.
         # Order lifecycle transitions are owned by submit/result/report APIs.
         return self._skipped("Platform API does not expose daemon progress updates")
 
     async def notify_analysis_result(
-        self, order_id: str, service_code: str, success: bool = True, log: str = ""
+        self, order_id: str, service_code: str, success: bool = True, log: str = "",
+        callback_url: Optional[str] = None,
+        result_data: Optional[Dict[str, Any]] = None,
     ) -> NotificationResult:
         try:
             if not settings.platform_api_enabled:
                 return self._skipped()
-            url = f"{self.base_url}/analysis-results/{order_id}"
-            payload = {"success": success, "log": log}
+            url = f"{self._resolve_base(callback_url)}/analysis-results/{order_id}"
+            # Preserve the baseline daemon contract: the result JSON is the
+            # analysis-result request body, with completion metadata added.
+            # The TAR remains an auxiliary downloadable archive, so a failed
+            # archive upload must not discard the review/result payload.
+            payload = dict(result_data) if result_data else {}
+            payload["success"] = success
+            payload["log"] = log
             response = await auth_request(method="POST", url=url, json=payload, timeout=30.0)
             return NotificationResult(
                 status=NotificationStatus.SUCCESS, response_code=response.status_code
@@ -354,12 +428,13 @@ class PlatformClient:
             return NotificationResult(status=NotificationStatus.FAILED, message=str(e))
 
     async def notify_analysis_failed(
-        self, order_id: str, service_code: str, error: str
+        self, order_id: str, service_code: str, error: str,
+        callback_url: Optional[str] = None,
     ) -> NotificationResult:
         try:
             if not settings.platform_api_enabled:
                 return self._skipped()
-            url = f"{self.base_url}/orders/{order_id}/failed"
+            url = f"{self._resolve_base(callback_url)}/orders/{order_id}/failed"
             payload = {"failedReason": error}
             response = await auth_request(method="PATCH", url=url, json=payload, timeout=10.0)
             return NotificationResult(
@@ -369,14 +444,17 @@ class PlatformClient:
             logger.error(f"notify_analysis_failed for {order_id}: {e}")
             return NotificationResult(status=NotificationStatus.FAILED, message=str(e))
 
-    async def upload_analysis_file(self, order_id: str, tar_path: str) -> NotificationResult:
+    async def upload_analysis_file(
+        self, order_id: str, tar_path: str,
+        callback_url: Optional[str] = None,
+    ) -> NotificationResult:
         try:
             if not settings.platform_api_enabled:
                 return self._skipped()
             if not os.path.exists(tar_path):
                 return NotificationResult(status=NotificationStatus.NOT_FOUND, message=f"File not found: {tar_path}")
 
-            url = f"{self.base_url}/analysis-results/{order_id}/tar"
+            url = f"{self._resolve_base(callback_url)}/analysis-results/{order_id}/tar"
             for attempt in range(3):
                 try:
                     ticket = await auth_request(method="POST", url=url, timeout=30.0)
@@ -396,7 +474,8 @@ class PlatformClient:
             return NotificationResult(status=NotificationStatus.FAILED, message=str(e))
 
     async def upload_pdf_report(
-        self, order_id: str, pdf_path: str, *, signed: bool = False
+        self, order_id: str, pdf_path: str, *, signed: bool = False,
+        callback_url: Optional[str] = None,
     ) -> NotificationResult:
         try:
             if not settings.platform_api_enabled:
@@ -404,7 +483,7 @@ class PlatformClient:
             if not os.path.exists(pdf_path):
                 return NotificationResult(status=NotificationStatus.NOT_FOUND, message=f"PDF not found: {pdf_path}")
 
-            url = f"{self.base_url}/orders/{order_id}"
+            url = f"{self._resolve_base(callback_url)}/orders/{order_id}"
             metadata = {
                 "filename": os.path.basename(pdf_path),
                 "contentType": "application/pdf",
@@ -439,23 +518,37 @@ class PlatformClient:
             "Content-Type": content_type,
             "Content-Length": str(os.path.getsize(path)),
         }
-        async with httpx.AsyncClient(timeout=300.0) as client:
+        async def _strip_expect(request: httpx.Request) -> None:
+            request.headers.pop("Expect", None)
+
+        async with httpx.AsyncClient(
+            timeout=300.0,
+            event_hooks={"request": [_strip_expect]},
+        ) as client:
             response = await client.put(url, content=chunks(), headers=put_headers)
             trace_api_exchange("PUT", url, put_headers, f"<{os.path.getsize(path)} bytes>", response, direction="Daemon ---------> Storage")
             response.raise_for_status()
 
     async def upload_all_outputs(
-        self, order_id: str, service_code: str, output_files: List[OutputFile]
+        self, order_id: str, service_code: str, output_files: List[OutputFile],
+        callback_url: Optional[str] = None,
     ) -> Dict[str, NotificationResult]:
         results = {}
         for of in output_files:
             ft = of.file_type.lower()
             if ft in ("tar", "output_tar"):
-                results[of.file_type] = await self.upload_analysis_file(order_id, of.file_path)
+                results[of.file_type] = await self.upload_analysis_file(
+                    order_id, of.file_path, callback_url=callback_url
+                )
             elif ft == "pdf":
-                results[of.file_type] = await self.upload_pdf_report(order_id, of.file_path)
+                results[of.file_type] = await self.upload_pdf_report(
+                    order_id, of.file_path, callback_url=callback_url
+                )
             elif ft == "signed_pdf":
-                results[of.file_type] = await self.upload_pdf_report(order_id, of.file_path, signed=True)
+                results[of.file_type] = await self.upload_pdf_report(
+                    order_id, of.file_path, signed=True,
+                    callback_url=callback_url,
+                )
             else:
                 logger.debug(f"Skipping upload for file_type: {of.file_type}")
         return results

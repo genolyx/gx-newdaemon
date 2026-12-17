@@ -158,7 +158,8 @@ def setup_middleware(app):
         if not should_skip:
             path_qs = request.url.path
             if request.url.query:
-                path_qs = f"{path_qs}?{request.url.query}"
+                # Query parameters may contain api_key or signed URL data.
+                path_qs = f"{path_qs}?[REDACTED]"
             peer = (
                 f"{request.client.host}:{request.client.port}"
                 if request.client else "-"

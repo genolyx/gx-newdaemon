@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 
-from app import auth_client, platform_client
+from app import auth_client, http_trace, platform_client
 from app.auth_client import AuthClient
 from app.config import Settings, settings
 from app.models import NotificationStatus, OrderDetailSubmit, SubmitOrderDto
@@ -79,11 +79,22 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, content=b"FASTQ")
             if r.url.path.endswith("/orders/ORDER"):
                 return httpx.Response(200, json={"body": [{"id": "SEQ", "orderId": None, "filename": "R1.fastq.gz"}]})
-            return httpx.Response(200, json={"body": {"url": "https://storage.test/fastq"}})
+            return httpx.Response(
+                200,
+                json={
+                    "body": {
+                        "url": "https://storage.test/fastq?X-Amz-Signature=secret-signature"
+                    }
+                },
+            )
         self.reply = reply
         records = await platform_client.get_order_sequencing_data("ORDER")
         self.assertEqual(records[0].asset.path, "R1.fastq.gz")
-        path = await platform_client._download_single_fastq("SEQ", records[0].asset.path, self.temp.name)
+        with self.assertLogs("app.platform_client", level="INFO") as captured:
+            path = await platform_client._download_single_fastq(
+                "SEQ", records[0].asset.path, self.temp.name
+            )
+        self.assertNotIn("secret-signature", "\n".join(captured.output))
         self.assertEqual(Path(path).read_bytes(), b"FASTQ")
         self.assertEqual(self.paths()[:2], [("GET", "/api/sequencing-data/orders/ORDER"), ("GET", "/api/sequencing-data/SEQ")])
 
@@ -133,7 +144,19 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_results_and_failed_paths(self):
         self.reply = lambda r: httpx.Response(201 if r.method == "POST" else 200, json={"body": {}})
-        self.assertEqual((await self.client.notify_analysis_result("ORDER", "nipt")).status, NotificationStatus.SUCCESS)
+        result_data = {"NIPT": {"final_results": {"QC_result": "PASS"}}}
+        self.assertEqual(
+            (
+                await self.client.notify_analysis_result(
+                    "ORDER", "nipt", result_data=result_data
+                )
+            ).status,
+            NotificationStatus.SUCCESS,
+        )
+        self.assertEqual(
+            json.loads(self.requests[-1].content),
+            {**result_data, "success": True, "log": ""},
+        )
         await self.client.notify_analysis_failed("ORDER", "nipt", "analysis failed")
         self.assertEqual(self.paths(), [("POST", "/api/analysis-results/ORDER"), ("PATCH", "/api/orders/ORDER/failed")])
         self.assertEqual(json.loads(self.requests[-1].content), {"failedReason": "analysis failed"})
@@ -188,11 +211,16 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.upload_pdf_report("ORDER", "/missing.pdf")).status, NotificationStatus.NOT_FOUND)
         self.assertEqual(self.requests, [])
 
-    async def test_empty_submit_metadata_from_order_client_and_labs(self):
+    async def test_resolver_returns_baseline_submit_dto_without_clinical_data(self):
         with patch.object(settings, 'api_username', 'test-user'), patch.object(settings, 'api_password', 'test-password'):
             def reply(request):
                 if request.url.path == '/api/orders/ORDER':
-                    body = {'id':'ORDER', 'clientId':'CLIENT', 'sampleId':'sample', 'serviceData':{'patientBirthDate':'1990-01-01'}}
+                    body = {
+                        'id':'ORDER',
+                        'clientId':'CLIENT',
+                        'sampleId':'sample',
+                        'serviceData':{'patientBirthDate':'1990-01-01'},
+                    }
                 elif request.url.path.endswith('/labs'):
                     body = [{'identifier':'lab'}, {'identifier':None}]
                 else:
@@ -201,10 +229,12 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
             self.reply = reply
             dto = await platform_client.resolve_portal_submit('ORDER','NIPT',{})
         self.assertEqual(dto.type,'NIPT')
-        self.assertEqual(dto.patientBirthDate,'1990-01-01')
-        self.assertEqual(dto.sampleBarcode,'sample')
         self.assertEqual(dto.sequencingDataMethod,'REMOTE')
         self.assertEqual(dto.labIdentifier,['lab'])
+        self.assertEqual(
+            set(dto.model_dump()),
+            {'sequencingDataMethod', 'labIdentifier', 'type', 'analysisMode'},
+        )
         self.assertEqual(self.paths(), [('GET','/api/orders/ORDER'),('GET','/api/organization/clients/CLIENT'),('GET','/api/organization/clients/CLIENT/labs')])
 
     async def test_partner_metadata_and_birth_alias(self):
@@ -230,7 +260,49 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         data = {'patientBirthDate':'1990-01-01','sequencingDataMethod':'REMOTE','labIdentifier':['lab']}
         dto = await platform_client.resolve_portal_submit('ORDER','NIPT',data)
         self.assertEqual(dto.type,'NIPT')
+        self.assertEqual(dto.sequencingDataMethod, 'REMOTE')
+        self.assertEqual(dto.labIdentifier, ['lab'])
         self.assertEqual(self.requests,[])
+
+    async def test_callback_base_is_used_for_result_failed_tar_and_pdf(self):
+        callback = 'https://callback.test/custom/api/'
+
+        def reply(request):
+            if request.method == 'PUT':
+                return httpx.Response(200)
+            if request.url.path.endswith('/tar'):
+                return httpx.Response(
+                    201,
+                    json={'body': {'key': 'tar-key', 'url': 'https://storage.test/tar'}},
+                )
+            if request.url.path.endswith('/report-upload'):
+                return httpx.Response(
+                    201,
+                    json={'body': {
+                        'assetId': 'asset',
+                        'uploadUrl': 'https://storage.test/pdf',
+                        'contentType': 'application/pdf',
+                    }},
+                )
+            return httpx.Response(201, json={'body': {}})
+
+        self.reply = reply
+        await self.client.notify_analysis_result('ORDER', 'nipt', callback_url=callback)
+        await self.client.notify_analysis_failed('ORDER', 'nipt', 'failed', callback_url=callback)
+        await self.client.upload_analysis_file('ORDER', str(self.file), callback_url=callback)
+        await self.client.upload_pdf_report('ORDER', str(self.file), callback_url=callback)
+        callback_paths = [
+            request.url.path for request in self.requests
+            if request.url.host == 'callback.test'
+        ]
+        self.assertEqual(callback_paths, [
+            '/custom/api/analysis-results/ORDER',
+            '/custom/api/orders/ORDER/failed',
+            '/custom/api/analysis-results/ORDER/tar',
+            '/custom/api/analysis-results/ORDER/tar/complete',
+            '/custom/api/orders/ORDER/report-upload',
+            '/custom/api/orders/ORDER/report',
+        ])
 
     async def test_daemon_key_is_only_used_for_analysis_result_post(self):
         with patch.object(settings, 'api_access_key', 'test-daemon-key'):
@@ -268,9 +340,53 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         text = "\n".join(captured.output)
         self.assertIn("[Daemon ---------> Portal]", text)
         self.assertIn("request headers:", text)
-        self.assertIn("Bearer platform-token", text)
+        self.assertNotIn("Bearer platform-token", text)
+        self.assertIn("Authorization: [REDACTED]", text)
         self.assertIn('"ok": true', text)
         self.assertIn("\n    \"body\":", text)
+
+    async def test_verbose_trace_redacts_credentials_tokens_and_signed_urls(self):
+        self.reply = lambda r: httpx.Response(
+            200,
+            json={
+                "body": {
+                    "accessToken": "response-access-token",
+                    "refreshToken": "response-refresh-token",
+                    "url": "https://storage.test/file?X-Amz-Signature=secret-signature",
+                }
+            },
+        )
+        with patch.object(settings, "verbose", True), patch.object(settings, "debug_http", False):
+            with self.assertLogs("app.http_trace", level="INFO") as captured:
+                await auth_client._auth_client.auth_request(
+                    "POST",
+                    "https://new-api.genolyx.com/api/orders/ORDER?key=secret-query",
+                    json={
+                        "username": "daemon",
+                        "password": "login-password",
+                        "refreshToken": "request-refresh-token",
+                    },
+                )
+        text = "\n".join(captured.output)
+        for secret in (
+            "platform-token",
+            "secret-query",
+            "login-password",
+            "request-refresh-token",
+            "response-access-token",
+            "response-refresh-token",
+            "secret-signature",
+        ):
+            self.assertNotIn(secret, text)
+        self.assertIn("[REDACTED]", text)
+
+    async def test_inbound_json_bytes_are_redacted(self):
+        rendered = http_trace._format_body(
+            b'{"password":"secret-password","accessToken":"secret-token"}'
+        )
+        self.assertNotIn("secret-password", rendered)
+        self.assertNotIn("secret-token", rendered)
+        self.assertIn("[REDACTED]", rendered)
 
     async def test_api_trace_is_silent_without_verbose(self):
         self.reply = lambda r: httpx.Response(200, json={"body": {}})
