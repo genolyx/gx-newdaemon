@@ -14,6 +14,7 @@ def _result(status):
 
 async def _run_job(
     tmp_path, upload_results, callback_url="https://callback.test/api", inputs_ready=True,
+    stop_while_preparing=False,
 ):
     order_id = "ORDER"
     (tmp_path / f"{order_id}.json").write_text(
@@ -45,6 +46,8 @@ async def _run_job(
     plugin = MagicMock()
     plugin.display_name = "NIPT"
     plugin.prepare_inputs = AsyncMock(return_value=inputs_ready)
+    if stop_while_preparing:
+        plugin.prepare_inputs.side_effect = lambda _: runner.record_stop_request(order_id) or True
     plugin.get_pipeline_command = AsyncMock(return_value="true")
     plugin.check_completion = AsyncMock(return_value=True)
     plugin.process_results = AsyncMock(return_value=True)
@@ -87,6 +90,15 @@ def test_start_is_not_reported_when_the_inputs_fail(tmp_path):
     runner._platform_client.notify_analysis_started.assert_not_awaited()
     runner._run_pipeline.assert_not_awaited()
     runner._platform_client.notify_analysis_failed.assert_awaited_once()
+
+
+def test_stop_while_preparing_inputs_never_starts_the_pipeline(tmp_path):
+    runner, _, job = asyncio.run(_run_job(tmp_path, {}, stop_while_preparing=True))
+    runner._run_pipeline.assert_not_awaited()
+    runner._platform_client.notify_analysis_started.assert_not_awaited()
+    runner._platform_client.notify_analysis_failed.assert_not_awaited()
+    runner._queue_manager.mark_cancelled.assert_awaited_once_with(job)
+    assert not runner.stop_requested("ORDER")
 
 
 def test_pdf_upload_failure_is_hard_and_failure_uses_callback(tmp_path):

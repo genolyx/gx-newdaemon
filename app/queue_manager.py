@@ -163,8 +163,6 @@ class QueueManager:
         self._jobs: Dict[str, Job] = {}  # order_id -> Job (QUEUED, 큐 대기)
         self._running_jobs: Dict[str, Job] = {}  # order_id -> Job (실행 중)
         self._completed_jobs: Dict[str, Job] = {}  # order_id -> Job (완료/실패/취소)
-        self._cancel_requested: Set[str] = set()  # QUEUED 작업 dequeue 시 버림
-
         # 서비스별 통계
         self._stats: Dict[str, Dict[str, int]] = defaultdict(
             lambda: {"queued": 0, "running": 0, "completed": 0, "failed": 0}
@@ -396,28 +394,13 @@ class QueueManager:
             job = self._unpack_queue_item(raw)
 
             async with self._lock:
-                if job.order_id in self._cancel_requested:
-                    self._cancel_requested.discard(job.order_id)
-                    self._stats[job.service_code]["queued"] = max(
-                        0, self._stats[job.service_code]["queued"] - 1
-                    )
-                    self._jobs.pop(job.order_id, None)
-                    job.status = OrderStatus.CANCELLED
-                    job.completed_at = now_kst_iso()
-                    job.updated_at = now_kst_iso()
-                    job.message = "Cancelled while queued"
-                    self._completed_jobs[job.order_id] = job
-                    cancelled = job
-                else:
-                    self._stats[job.service_code]["queued"] = max(
-                        0, self._stats[job.service_code]["queued"] - 1
-                    )
-                    cancelled = None
-                    slot_wait = job.message == "Waiting for service slot"
-
-            if cancelled is not None:
-                await self.persist_job(cancelled)
-                continue
+                # request_cancel_queued already closed this job; only its queue item is left.
+                if job.status == OrderStatus.CANCELLED:
+                    continue
+                self._stats[job.service_code]["queued"] = max(
+                    0, self._stats[job.service_code]["queued"] - 1
+                )
+                slot_wait = job.message == "Waiting for service slot"
 
             # Slot-wait bounces stay QUEUED. Skip the rewrite on every spin.
             if not slot_wait:
@@ -457,6 +440,8 @@ class QueueManager:
     async def requeue_for_slot(self, job: Job) -> None:
         """Put a dequeued job back on the queue after a failed try_acquire_slot."""
         async with self._lock:
+            if job.status == OrderStatus.CANCELLED:
+                return
             already_waiting = job.message == "Waiting for service slot"
             job.status = OrderStatus.QUEUED
             job.updated_at = now_kst_iso()
@@ -767,7 +752,6 @@ class QueueManager:
             self._jobs.pop(order_id, None)
             self._running_jobs.pop(order_id, None)
             self._completed_jobs.pop(order_id, None)
-            self._cancel_requested.discard(order_id)
             pending: List[Job] = []
             while True:
                 try:
@@ -818,7 +802,6 @@ class QueueManager:
             self._stats[job.service_code]["queued"] = max(
                 0, self._stats[job.service_code]["queued"] - 1
             )
-            self._cancel_requested.discard(order_id)
             pending: List[Job] = []
             while True:
                 try:
@@ -941,13 +924,22 @@ class QueueManager:
         return True, msg, detail
 
     async def request_cancel_queued(self, order_id: str) -> bool:
-        """QUEUED 상태 주문에 대해 dequeue 시 버리도록 표시."""
+        """QUEUED 주문을 바로 취소한다. 같은 주문을 곧바로 다시 제출할 수 있다."""
         async with self._lock:
             job = self._jobs.get(order_id)
             if not job or job.status != OrderStatus.QUEUED:
                 return False
-            self._cancel_requested.add(order_id)
-        logger.info(f"Cancel requested for queued order {order_id}")
+            del self._jobs[order_id]
+            self._stats[job.service_code]["queued"] = max(
+                0, self._stats[job.service_code]["queued"] - 1
+            )
+            job.status = OrderStatus.CANCELLED
+            job.completed_at = now_kst_iso()
+            job.updated_at = now_kst_iso()
+            job.message = "Cancelled while queued"
+            self._completed_jobs[order_id] = job
+        logger.info(f"Cancelled queued order {order_id}")
+        await self.persist_job(job)
         return True
 
     async def mark_cancelled(self, job: Job, message: str = "Cancelled by user"):

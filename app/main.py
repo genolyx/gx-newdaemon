@@ -1627,6 +1627,23 @@ async def _platform_submit_core(
         raise HTTPException(500, f"Internal server error: {str(e)}")
 
 
+# Report templates are chosen by these codes, not by the Portal package.
+_REPORT_PACKAGE_CODES = {
+    "carrier_screening": "CarrierScreening",
+    "whole_exome": "WholeExome",
+    "health_screening": "HealthScreening",
+}
+
+
+def _report_package_code(service_code: str, od: "OrderDetailResponse") -> str:
+    ordered = str((od.package or {}).get("code") or "").strip().lower()
+    if service_code == "carrier_screening" and (
+        (od.patient2Name or "").strip() or ordered == "couplescarrier"
+    ):
+        return "CouplesCarrier"
+    return _REPORT_PACKAGE_CODES[service_code]
+
+
 def _map_platform_order_to_carrier_params(
     job: Job, od: "OrderDetailResponse", dto: SubmitOrderDto
 ) -> None:
@@ -1634,12 +1651,9 @@ def _map_platform_order_to_carrier_params(
 
     로컬 Create Order 폼이 채우는 params.carrier 스키마와 동일하게 구성해
     하위 플러그인(validate_params, get_pipeline_command, report 생성)이 그대로 사용할 수 있게 함.
-    주문의 wesPanelId를 우선 사용하고, 없을 때만 CARRIER_DEFAULT_WES_PANEL_ID로 fallback.
+    interpretation panel은 주문에 반드시 있어야 하며 기본값으로 대체하지 않는다.
     capture panel은 interpretation panel과 별개이며, 없으면 플러그인 기본값을 쓴다.
     """
-    wes_panel_id = (od.wesPanelId or "").strip() or (
-        getattr(settings, "carrier_default_wes_panel_id", None) or ""
-    )
     hospital_name = ""
     if od.hospital and isinstance(od.hospital, dict):
         hospital_name = od.hospital.get("name", "") or od.hospital.get("hospitalName", "")
@@ -1657,12 +1671,22 @@ def _map_platform_order_to_carrier_params(
         "sample_collection_date": od.sampleCollectedAt or "",
         "receipt_date":       od.receiptDate or "",
         "indication_for_testing": (od.indication or []),
-        "package_code":       od.packageId or "",
-        "wes_panel_id": wes_panel_id,
+        "package_code":       _report_package_code(job.service_code, od),
+        "wes_panel_id": (od.wesPanelId or "").strip(),
         "capture_panel_id": (od.capturePanelId or "").strip(),
-        # Platform submit 표시 — validate_params에서 strict 완화에 사용
-        "_platform_submit": True,
+        "patient2_name":      (od.patient2Name or "").strip(),
+        "patient2_birth":     od.patient2Birth or "",
+        "patient2_gender":    od.patient2Gender or "",
     }
+    # Unset options stay out, so the report keeps its own defaults.
+    if od.includePgx is not None:
+        carrier["include_pgx"] = od.includePgx
+    # Result processing reads these two at the top level, not under carrier.
+    if od.includeApoePgx is not None:
+        carrier["include_apoe_pgx"] = od.includeApoePgx
+        job.params["include_apoe_pgx"] = od.includeApoePgx
+    if od.maxAf is not None:
+        job.params["max_af"] = od.maxAf
     # 기존 params.carrier 값이 있으면 유지(로컬 submit 경로와 혼용 방지)
     if not job.params.get("carrier"):
         job.params["carrier"] = carrier
@@ -1705,7 +1729,46 @@ def _map_platform_order_to_sgnipt_params(job: Job, od: "OrderDetailResponse") ->
     logger.debug("[sgnipt] Mapped platform order → params.nipt for %s", job.order_id)
 
 
+def _check_carrier_order(job: Job) -> None:
+    """Refuse an incomplete order before downloading large FASTQ files."""
+    carrier = job.params["carrier"]
+    # Whole exome accepts an empty panel locally, but a Portal order always names one.
+    if not carrier.get("wes_panel_id"):
+        raise RuntimeError("Invalid order: an interpretation panel (wesPanelId) is required")
+    if carrier.get("package_code") == "CouplesCarrier" and not carrier.get("patient2_name"):
+        raise RuntimeError("Invalid order: a couples order needs the partner name (patient2Name)")
+    valid, reason = get_plugin(job.service_code).validate_params(job.params, strict=True)
+    if not valid:
+        raise RuntimeError(f"Invalid order: {reason}")
+
+
+# Orders being read and downloaded. They are not in the queue yet.
+_platform_intake: Dict[str, asyncio.Task] = {}
+
+
 async def _enqueue_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: Job):
+    """Run the intake as a task, so a stop request can end the download."""
+    task = asyncio.create_task(_prepare_platform_order(qm, order_id, dto, job))
+    _platform_intake[order_id] = task
+    try:
+        await asyncio.wait([task])
+        if task.cancelled():
+            logger.info(f"[{job.service_code}] Platform order {order_id} stopped before queueing")
+    finally:
+        if _platform_intake.get(order_id) is task:
+            del _platform_intake[order_id]
+
+
+async def _stop_platform_intake(order_id: str) -> bool:
+    task = _platform_intake.get(order_id)
+    if not task or task.done():
+        return False
+    task.cancel()
+    await asyncio.wait([task])
+    return True
+
+
+async def _prepare_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: Job):
     """Background task: Platform API GET 후 FASTQ fetch → enqueue (모든 서비스 공통).
 
     1. GET /analysis/order/{id} → patientBirth, sampleBarcode 등 임상 정보 취득
@@ -1773,10 +1836,7 @@ async def _enqueue_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: J
             sc = job.service_code or ""
             if sc in _CARRIER_LIKE:
                 _map_platform_order_to_carrier_params(job, order_detail, dto)
-                # Check the panel before downloading large FASTQ files.
-                valid, reason = get_plugin(sc).validate_params(job.params, strict=True)
-                if not valid:
-                    raise RuntimeError(f"Invalid order: {reason}")
+                _check_carrier_order(job)
             elif sc == "sgnipt":
                 _map_platform_order_to_sgnipt_params(job, order_detail)
 
@@ -3020,8 +3080,11 @@ async def stop_order(order_id: str):
     """Stop a running order."""
     qm = get_queue_manager()
     runner = get_runner()
+    intake_stopped = await _stop_platform_intake(order_id)
     job = qm.get_job(order_id)
     if not job:
+        if intake_stopped:
+            return {"status": "stop_requested", "order_id": order_id, "pid_killed": False}
         raise HTTPException(404, f"Order not found: {order_id}")
 
     if job.status == OrderStatus.QUEUED:

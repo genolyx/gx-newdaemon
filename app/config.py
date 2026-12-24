@@ -151,8 +151,6 @@ class Settings(BaseSettings):
     carrier_capture_panel_bed_dir: Optional[str] = Field(default=None)
     carrier_default_backbone_bed: Optional[str] = Field(default=None)
     carrier_default_disease_bed: Optional[str] = Field(default=None)
-    # Platform submit 시 wes_panel_id가 없을 때 사용할 기본 패널 ID (빈 문자열이면 패널 미사용)
-    carrier_default_wes_panel_id: Optional[str] = Field(default=None)
     # 임시 플래그: true이면 모든 carrier/exome/health 잡을 --no-resume으로 실행 (테스트용)
     carrier_no_resume: bool = Field(default=False)
 

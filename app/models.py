@@ -8,7 +8,7 @@ Merges:
 
 from enum import Enum
 from typing import Optional, Dict, Any, List, Literal
-from pydantic import BaseModel, Field, Extra, model_validator
+from pydantic import BaseModel, Field, Extra, field_validator, model_validator
 
 from .datetime_kst import now_kst_iso
 
@@ -131,6 +131,13 @@ class OrderDetailResponse(BaseModel):
     # Carrier / exome / health: interpretation panel and sequencing capture panel
     wesPanelId: Optional[str] = None
     capturePanelId: Optional[str] = None
+    # Carrier / exome / health: report options and the couples partner
+    includePgx: Optional[bool] = None
+    includeApoePgx: Optional[bool] = None
+    maxAf: Optional[float] = None
+    patient2Name: Optional[str] = None
+    patient2Birth: Optional[str] = None
+    patient2Gender: Optional[str] = None
     showFetalGender: Optional[str] = None
     resample: Optional[str] = None
     status: Optional[str] = None
@@ -139,6 +146,11 @@ class OrderDetailResponse(BaseModel):
     pdf: Optional[Dict[str, Any]] = None
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("includePgx", "includeApoePgx", "maxAf", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: Any) -> Any:
+        return None if isinstance(value, str) and not value.strip() else value
 
     def get_template_key(self) -> str:
         return self.templateKey or "Default"

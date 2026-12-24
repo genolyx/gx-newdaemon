@@ -211,7 +211,9 @@ class PipelineRunner:
                     continue
 
                 try:
-                    await self._execute_job(job, worker_id)
+                    # It can be cancelled between leaving the queue and taking a slot.
+                    if job.status != OrderStatus.CANCELLED:
+                        await self._execute_job(job, worker_id)
                 finally:
                     self._queue_manager.release_slot(job.service_code)
 
@@ -278,6 +280,10 @@ class PipelineRunner:
                     "this daemon capture: %s/pipeline.log",
                     job.service_code, lg, lg, lg,
                 )
+
+            # A stop during input preparation has no process to kill.
+            if job.order_id in self._user_cancelled:
+                raise RuntimeError("Cancelled by user")
 
             # Inputs are ready, so the Portal order moves from submitted to in analysis.
             await self._platform_client.notify_analysis_started(
@@ -450,6 +456,8 @@ class PipelineRunner:
         finally:
             # 프로세스 참조 정리
             self._active_processes.pop(job.order_id, None)
+            # A late stop request must not cancel the next run of this order.
+            self._user_cancelled.discard(job.order_id)
             
             # 플러그인 정리
             try:
