@@ -128,6 +128,9 @@ class OrderDetailResponse(BaseModel):
     indicationForTestingSpecify: Optional[str] = None
     sampleBarcode: Optional[str] = None
     sampleId: Optional[str] = None
+    # Carrier / exome / health: interpretation panel and sequencing capture panel
+    wesPanelId: Optional[str] = None
+    capturePanelId: Optional[str] = None
     showFetalGender: Optional[str] = None
     resample: Optional[str] = None
     status: Optional[str] = None

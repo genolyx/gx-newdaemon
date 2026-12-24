@@ -154,15 +154,36 @@ async def _download_single_fastq(file_id: str, file_path: str, local_dir: str) -
     resp = await auth_request("GET", url)
     resp.raise_for_status()
     file_url = resp.json()["body"]["url"]
-    logger.info("Downloading FASTQ from storage: %s", os.path.basename(file_path))
-    async with httpx.AsyncClient() as client:
-        file_resp = await client.get(file_url, timeout=600.0)
-        trace_api_exchange("GET", file_url, {}, None, file_resp, direction="Daemon ---------> Storage")
-        file_resp.raise_for_status()
-    local_path = os.path.join(local_dir, os.path.basename(file_path))
-    with open(local_path, "wb") as f:
-        f.write(file_resp.content)
-    logger.info(f"Downloaded: {local_path} ({os.path.getsize(local_path)} bytes)")
+    name = os.path.basename(file_path)
+    logger.info("Downloading FASTQ from storage: %s", name)
+    local_path = os.path.join(local_dir, name)
+    # An unfinished file must not look like a FASTQ to check_local_fastq_exist.
+    part_path = f"{local_path}.part"
+    try:
+        # The timeout applies to each read, not to the whole transfer.
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            async with client.stream("GET", file_url) as file_resp:
+                trace_api_exchange(
+                    "GET", file_url, {}, None,
+                    httpx.Response(file_resp.status_code, headers=file_resp.headers),
+                    direction="Daemon ---------> Storage",
+                )
+                if file_resp.status_code != 200:
+                    # raise_for_status() would put the signed URL in the error.
+                    raise RuntimeError(f"FASTQ download failed ({file_resp.status_code}): {name}")
+                expected = file_resp.headers.get("content-length")
+                size = 0
+                with open(part_path, "wb") as f:
+                    async for chunk in file_resp.aiter_raw():
+                        f.write(chunk)
+                        size += len(chunk)
+        if size == 0 or (expected is not None and size != int(expected)):
+            raise RuntimeError(f"FASTQ download is incomplete ({size} of {expected} bytes): {name}")
+        os.replace(part_path, local_path)
+    finally:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+    logger.info(f"Downloaded: {local_path} ({size} bytes)")
     return local_path
 
 
@@ -425,6 +446,22 @@ class PlatformClient:
             )
         except Exception as e:
             logger.error(f"notify_analysis_result failed for {order_id}: {e}")
+            return NotificationResult(status=NotificationStatus.FAILED, message=str(e))
+
+    async def notify_analysis_started(
+        self, order_id: str, service_code: str, callback_url: Optional[str] = None,
+    ) -> NotificationResult:
+        """Move the Portal order into analysis. The pipeline runs even if this fails."""
+        try:
+            if not settings.platform_api_enabled:
+                return self._skipped()
+            url = f"{self._resolve_base(callback_url)}/orders/{order_id}/in-analysis"
+            response = await auth_request(method="PATCH", url=url, timeout=10.0)
+            return NotificationResult(
+                status=NotificationStatus.SUCCESS, response_code=response.status_code
+            )
+        except Exception as e:
+            logger.error(f"notify_analysis_started failed for {order_id}: {e}")
             return NotificationResult(status=NotificationStatus.FAILED, message=str(e))
 
     async def notify_analysis_failed(

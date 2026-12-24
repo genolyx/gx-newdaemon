@@ -279,6 +279,10 @@ class PipelineRunner:
                     job.service_code, lg, lg, lg,
                 )
 
+            # Inputs are ready, so the Portal order moves from submitted to in analysis.
+            await self._platform_client.notify_analysis_started(
+                job.order_id, job.service_code, callback_url=job.callback_url,
+            )
             exit_code = await self._run_pipeline(job, command)
 
             if job.order_id in self._user_cancelled:

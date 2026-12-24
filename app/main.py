@@ -1634,8 +1634,12 @@ def _map_platform_order_to_carrier_params(
 
     로컬 Create Order 폼이 채우는 params.carrier 스키마와 동일하게 구성해
     하위 플러그인(validate_params, get_pipeline_command, report 생성)이 그대로 사용할 수 있게 함.
-    wes_panel_id가 없으면 CARRIER_DEFAULT_WES_PANEL_ID 환경변수 값으로 fallback.
+    주문의 wesPanelId를 우선 사용하고, 없을 때만 CARRIER_DEFAULT_WES_PANEL_ID로 fallback.
+    capture panel은 interpretation panel과 별개이며, 없으면 플러그인 기본값을 쓴다.
     """
+    wes_panel_id = (od.wesPanelId or "").strip() or (
+        getattr(settings, "carrier_default_wes_panel_id", None) or ""
+    )
     hospital_name = ""
     if od.hospital and isinstance(od.hospital, dict):
         hospital_name = od.hospital.get("name", "") or od.hospital.get("hospitalName", "")
@@ -1654,8 +1658,8 @@ def _map_platform_order_to_carrier_params(
         "receipt_date":       od.receiptDate or "",
         "indication_for_testing": (od.indication or []),
         "package_code":       od.packageId or "",
-        # wes_panel_id: Platform 주문에 없으면 .env 기본값
-        "wes_panel_id": (getattr(settings, "carrier_default_wes_panel_id", None) or ""),
+        "wes_panel_id": wes_panel_id,
+        "capture_panel_id": (od.capturePanelId or "").strip(),
         # Platform submit 표시 — validate_params에서 strict 완화에 사용
         "_platform_submit": True,
     }
@@ -1721,6 +1725,9 @@ async def _enqueue_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: J
                 f"patientBirth={patient_birth}, sampleBarcode={sample_barcode}"
             )
         except Exception as e:
+            # Without the order the interpretation panel is unknown, so do not guess it.
+            if job.service_code in _CARRIER_LIKE:
+                raise RuntimeError(f"Could not read the order from the platform: {e}") from e
             logger.warning(
                 f"[{job.service_code}] Could not fetch order detail for {order_id}: {e}. "
                 "Continuing without clinical data."
@@ -1766,6 +1773,10 @@ async def _enqueue_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: J
             sc = job.service_code or ""
             if sc in _CARRIER_LIKE:
                 _map_platform_order_to_carrier_params(job, order_detail, dto)
+                # Check the panel before downloading large FASTQ files.
+                valid, reason = get_plugin(sc).validate_params(job.params, strict=True)
+                if not valid:
+                    raise RuntimeError(f"Invalid order: {reason}")
             elif sc == "sgnipt":
                 _map_platform_order_to_sgnipt_params(job, order_detail)
 

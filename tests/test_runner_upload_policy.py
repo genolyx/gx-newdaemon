@@ -12,7 +12,9 @@ def _result(status):
     return NotificationResult(status=status)
 
 
-async def _run_job(tmp_path, upload_results, callback_url="https://callback.test/api"):
+async def _run_job(
+    tmp_path, upload_results, callback_url="https://callback.test/api", inputs_ready=True,
+):
     order_id = "ORDER"
     (tmp_path / f"{order_id}.json").write_text(
         json.dumps({"NIPT": {"final_results": {"QC_result": "PASS"}}}),
@@ -35,13 +37,14 @@ async def _run_job(tmp_path, upload_results, callback_url="https://callback.test
     runner._platform_client = MagicMock()
     runner._platform_client.update_order_status = AsyncMock()
     runner._platform_client.upload_all_outputs = AsyncMock(return_value=upload_results)
+    runner._platform_client.notify_analysis_started = AsyncMock()
     runner._platform_client.notify_analysis_result = AsyncMock()
     runner._platform_client.notify_analysis_failed = AsyncMock()
     runner._run_pipeline = AsyncMock(return_value=0)
 
     plugin = MagicMock()
     plugin.display_name = "NIPT"
-    plugin.prepare_inputs = AsyncMock(return_value=True)
+    plugin.prepare_inputs = AsyncMock(return_value=inputs_ready)
     plugin.get_pipeline_command = AsyncMock(return_value="true")
     plugin.check_completion = AsyncMock(return_value=True)
     plugin.process_results = AsyncMock(return_value=True)
@@ -70,6 +73,20 @@ def test_tar_upload_failure_is_soft_and_result_data_reaches_callback(tmp_path):
     assert kwargs["callback_url"] == "https://callback.test/api"
     assert kwargs["result_data"]["NIPT"]["final_results"]["QC_result"] == "PASS"
     plugin.on_job_complete.assert_awaited_once_with(job)
+
+
+def test_start_is_reported_once_the_inputs_are_ready(tmp_path):
+    runner, _, _ = asyncio.run(_run_job(tmp_path, {}))
+    runner._platform_client.notify_analysis_started.assert_awaited_once_with(
+        "ORDER", "nipt", callback_url="https://callback.test/api"
+    )
+
+
+def test_start_is_not_reported_when_the_inputs_fail(tmp_path):
+    runner, _, _ = asyncio.run(_run_job(tmp_path, {}, inputs_ready=False))
+    runner._platform_client.notify_analysis_started.assert_not_awaited()
+    runner._run_pipeline.assert_not_awaited()
+    runner._platform_client.notify_analysis_failed.assert_awaited_once()
 
 
 def test_pdf_upload_failure_is_hard_and_failure_uses_callback(tmp_path):

@@ -1,4 +1,5 @@
 """Contract regressions for https://new-api.genolyx.com/api/docs/openapi.json."""
+import gzip
 import json
 import tempfile
 import unittest
@@ -11,6 +12,21 @@ from app import auth_client, http_trace, platform_client
 from app.auth_client import AuthClient
 from app.config import Settings, settings
 from app.models import NotificationStatus, OrderDetailSubmit, SubmitOrderDto
+
+
+class _Unread(httpx.AsyncByteStream):
+    def __init__(self, content):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+
+def _stored(content, **headers):
+    """A storage reply whose body has not been read yet, as on a real connection."""
+    return httpx.Response(
+        200, headers={k.replace("_", "-"): v for k, v in headers.items()}, stream=_Unread(content)
+    )
 
 
 class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
@@ -76,7 +92,7 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         def reply(r):
             if r.url.host == "storage.test":
                 self.assertNotIn("authorization", r.headers)
-                return httpx.Response(200, content=b"FASTQ")
+                return _stored(b"FASTQ", content_length="5")
             if r.url.path.endswith("/orders/ORDER"):
                 return httpx.Response(200, json={"body": [{"id": "SEQ", "orderId": None, "filename": "R1.fastq.gz"}]})
             return httpx.Response(
@@ -98,6 +114,39 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(path).read_bytes(), b"FASTQ")
         self.assertEqual(self.paths()[:2], [("GET", "/api/sequencing-data/orders/ORDER"), ("GET", "/api/sequencing-data/SEQ")])
 
+    async def test_failed_download_leaves_no_fastq_and_hides_the_signed_url(self):
+        replies = {
+            "truncated": (_stored(b"FASTQ", content_length="10"), "incomplete"),
+            "empty": (_stored(b""), "incomplete"),
+            "denied": (httpx.Response(403), "failed \\(403\\)"),
+        }
+        for name, (storage, message) in replies.items():
+            with self.subTest(name):
+                self.reply = lambda r: storage if r.url.host == "storage.test" else httpx.Response(
+                    200, json={"body": {"url": "https://storage.test/fastq?sig=secret-signature"}}
+                )
+                with self.assertRaisesRegex(RuntimeError, message) as raised:
+                    await platform_client._download_single_fastq("SEQ", "R1.fastq.gz", self.temp.name)
+                self.assertNotIn("secret-signature", str(raised.exception))
+                self.assertEqual([p.name for p in Path(self.temp.name).iterdir()], ["report.pdf"])
+
+    async def test_download_keeps_the_stored_gzip_bytes(self):
+        stored = gzip.compress(b"@read")
+        self.reply = lambda r: _stored(stored, content_encoding="gzip") if r.url.host == "storage.test" else httpx.Response(
+            200, json={"body": {"url": "https://storage.test/fastq"}}
+        )
+        with patch.object(settings, "verbose", True):
+            path = await platform_client._download_single_fastq("SEQ", "R1.fastq.gz", self.temp.name)
+        self.assertEqual(Path(path).read_bytes(), stored)
+
+    async def test_started_path_and_failure(self):
+        result = await self.client.notify_analysis_started("ORDER", "carrier_screening")
+        self.assertEqual(result.status, NotificationStatus.SUCCESS)
+        self.assertEqual(self.paths(), [("PATCH", "/api/orders/ORDER/in-analysis")])
+        self.reply = lambda r: httpx.Response(400, json={"message": "no"})
+        result = await self.client.notify_analysis_started("ORDER", "carrier_screening")
+        self.assertEqual(result.status, NotificationStatus.FAILED)
+
     async def test_remote_fastq_is_downloaded_and_paired_by_name(self):
         original_fastq_dir = settings.fastq_base_dir
         self.addCleanup(setattr, settings, "fastq_base_dir", original_fastq_dir)
@@ -105,7 +154,7 @@ class PlatformApiTests(unittest.IsolatedAsyncioTestCase):
         def reply(request):
             if request.url.host == "storage.test":
                 content = b"R1" if request.url.path.endswith("/r1") else b"R2"
-                return httpx.Response(200, content=content)
+                return _stored(content)
             if request.url.path.endswith("/orders/DGNPR26120002"):
                 return httpx.Response(200, json={"body": [
                     {"id": "S2", "filename": "DGNPR26120002_A260429_R2.fastq.gz"},
