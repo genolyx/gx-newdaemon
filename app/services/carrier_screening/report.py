@@ -1340,6 +1340,13 @@ def generate_report_json(
     )
 
     primary_patient = dict(patient_info)
+    # The Portal sends the current values, because an order can be edited after it was submitted.
+    hospital = primary_patient.pop("hospital", None)
+    doctor = primary_patient.pop("doctor", None)
+    if hospital is None:
+        hospital = order_flat.get("hospital_name") or order_flat.get("hospital") or ""
+    if doctor is None:
+        doctor = order_flat.get("doctor") or ""
     primary_patient.setdefault("name", sample_name)
     primary_patient["findings"] = primary_findings
     primary_patient.setdefault(
@@ -1435,10 +1442,8 @@ def generate_report_json(
         "pdf_template_kind": pdf_tk,
         "report_type": report_type_label_for_pdf_kind(pdf_tk),
         "language": (report_language or "EN").strip().upper() or "EN",
-        "hospital": order_flat.get("hospital_name")
-        or order_flat.get("hospital")
-        or "",
-        "doctor": order_flat.get("doctor") or "",
+        "hospital": hospital,
+        "doctor": doctor,
         "include_pgx": _include_pgx_on_pdf(order_flat.get("include_pgx")),
         # Proactive: APOE ε2/ε3/ε4 PDF block — default on for proactive health orders
         "include_apoe_on_proactive_pdf": (

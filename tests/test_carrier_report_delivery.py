@@ -143,3 +143,25 @@ def test_preview_uses_the_patient_and_text_sources_of_the_pdf(tmp_path, language
     assert b"c.35del" in response.body
     assert made["patient_info"] == {"name": "Kim", "dob": "1990-01-02"}
     assert made["gene_knowledge_enrich_on_report"] is main.settings.gene_knowledge_enrich_on_report
+
+
+@pytest.mark.parametrize("sent, printed", [
+    ({"hospital": "New Clinic", "doctor": "", "sample_id": "S2"}, ("New Clinic", "", "S2")),
+    ({}, ("Old Clinic", "Dr. Old", "S1")),
+])
+def test_values_sent_by_the_portal_replace_the_submitted_order(tmp_path, sent, printed):
+    import json
+    from app.services.carrier_screening.report import generate_report_json
+
+    params = _job(hospital_name="Old Clinic", doctor="Dr. Old", sample_id="S1").params
+    path = generate_report_json(
+        order_id="ORDER", sample_name="ORDER", confirmed_variants=[], reviewer_info={},
+        qc_summary={}, output_dir=str(tmp_path), patient_info={"name": "Kim", **sent},
+        order_params=params,
+    )
+    with open(path, encoding="utf-8") as f:
+        report = json.load(f)
+    metadata, patient = report["report_metadata"], report["primary_patient"]
+
+    assert (metadata["hospital"], metadata["doctor"], patient["sample_id"]) == printed
+    assert "hospital" not in patient
