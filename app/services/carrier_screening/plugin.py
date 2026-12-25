@@ -112,6 +112,48 @@ def carrier_report_output_dir(job: Job) -> str:
     return carrier_report_generation_paths(job)[0]
 
 
+def carrier_report_people(
+    job: Job,
+    kind: str,
+    patient_info: Optional[Dict] = None,
+    partner_info: Optional[Dict] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Patient and partner for the report. The order fills in what the request leaves out."""
+    from .report import CARRIER_PDF_SOLO_KINDS, _carrier_order_flat
+
+    params = _carrier_order_flat(job.params or {})
+    patient = dict(patient_info) if patient_info else {}
+    if not (patient.get("name") or "").strip():
+        patient["name"] = (params.get("patient_name") or "").strip() or job.sample_name
+    if not patient.get("dob") and params.get("patient_birth"):
+        patient["dob"] = params["patient_birth"]
+    if not patient.get("gender") and params.get("patient_gender"):
+        patient["gender"] = params["patient_gender"]
+
+    # Solo PDFs: carrier / exome / proactive / pgx — 파트너 섹션 없음
+    if kind in CARRIER_PDF_SOLO_KINDS:
+        return patient, None
+
+    # CouplesCarrier: carrier_couples_<lang>.html — patient2_* 또는 폼 partner
+    partner: Dict[str, Any] = {}
+    if partner_info and (partner_info.get("name") or "").strip():
+        partner = dict(partner_info)
+    else:
+        name = (params.get("patient2_name") or "").strip()
+        if name:
+            partner["name"] = name
+        if params.get("patient2_birth"):
+            partner["dob"] = params["patient2_birth"]
+        if params.get("patient2_gender"):
+            partner["gender"] = params["patient2_gender"]
+    if not (partner.get("name") or "").strip():
+        raise RuntimeError(
+            "Couples report requires a partner name (order patient2_name or partner name "
+            f"on the Generate Report form). Order: {job.order_id}"
+        )
+    return patient, partner
+
+
 def _extra_result_json_paths_for_carrier_report(job: Job) -> List[str]:
     """
     When report output root differs from pipeline ``job.output_dir``, ``result.json`` may only
@@ -2435,12 +2477,10 @@ class CarrierScreeningPlugin(ServicePlugin):
         try:
             import glob
             from .report import (
-                CARRIER_PDF_SOLO_KINDS,
                 generate_report_json,
                 generate_report_pdf,
                 carrier_report_template_kind,
                 resolve_report_languages,
-                _carrier_order_flat,
             )
             from .review import extract_qc_summary
 
@@ -2460,7 +2500,6 @@ class CarrierScreeningPlugin(ServicePlugin):
                 request_languages=languages,
                 default=settings.report_language_list,
             )
-            params = _carrier_order_flat(raw_params)
             if kind is None or not languages:
                 raise RuntimeError(
                     "Cannot determine PDF template or languages for this order "
@@ -2469,37 +2508,9 @@ class CarrierScreeningPlugin(ServicePlugin):
                     "whole exome, proactive, PGx) and report_language is EN, CN, or KO."
                 )
 
-            # Solo PDFs: carrier / exome / proactive / pgx — 파트너 섹션 없음
-            # CouplesCarrier: carrier_couples_<lang>.html — patient2_* 또는 폼 partner
-            if kind in CARRIER_PDF_SOLO_KINDS:
-                partner_info = None
-            else:
-                merged: Dict[str, Any] = {}
-                if partner_info and (partner_info.get("name") or "").strip():
-                    merged = dict(partner_info)
-                else:
-                    p2n = (params.get("patient2_name") or "").strip()
-                    if p2n:
-                        merged["name"] = p2n
-                    if params.get("patient2_birth"):
-                        merged["dob"] = params["patient2_birth"]
-                    if params.get("patient2_gender"):
-                        merged["gender"] = params["patient2_gender"]
-                if not (merged.get("name") or "").strip():
-                    raise RuntimeError(
-                        "Couples report requires a partner name (order patient2_name or partner name "
-                        f"on the Generate Report form). Order: {job.order_id}"
-                    )
-                partner_info = merged
-
-            pi = dict(patient_info) if patient_info else {}
-            if not (pi.get("name") or "").strip():
-                pi["name"] = (params.get("patient_name") or "").strip() or job.sample_name
-            if not pi.get("dob") and params.get("patient_birth"):
-                pi["dob"] = params["patient_birth"]
-            if not pi.get("gender") and params.get("patient_gender"):
-                pi["gender"] = params["patient_gender"]
-            patient_info = pi
+            patient_info, partner_info = carrier_report_people(
+                job, kind, patient_info, partner_info
+            )
 
             # 템플릿: 명시 → output_root/report_templates → data/report_templates → REPORT_TEMPLATE_DIR → 파이프라인
             template_dir = resolve_carrier_pdf_template_dir()

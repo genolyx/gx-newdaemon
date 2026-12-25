@@ -2443,14 +2443,13 @@ async def preview_report_html(order_id: str, request: ReportGenerateRequest):
     from .services.carrier_screening.report import (
         carrier_report_template_kind,
         resolve_report_languages,
-        _carrier_order_flat,
         generate_report_json,
         _render_html_for_language,
         carrier_pdf_jinja_stem,
-        CARRIER_PDF_SOLO_KINDS,
     )
     from .services.carrier_screening.plugin import (
         carrier_report_output_dir,
+        carrier_report_people,
         resolve_carrier_pdf_template_dir,
         _extra_result_json_paths_for_carrier_report,
     )
@@ -2469,16 +2468,12 @@ async def preview_report_html(order_id: str, request: ReportGenerateRequest):
 
     output_dir = carrier_report_output_dir(job)
     template_dir = resolve_carrier_pdf_template_dir()
-    params = _carrier_order_flat(p_raw)
-
-    if kind in CARRIER_PDF_SOLO_KINDS:
-        partner_info = None
-    else:
-        partner_info = request.partner_info
-
-    pi = dict(request.patient_info) if request.patient_info else {}
-    if not (pi.get("name") or "").strip():
-        pi["name"] = (params.get("patient_name") or "").strip() or job.sample_name
+    try:
+        pi, partner_info = carrier_report_people(
+            job, kind, request.patient_info, request.partner_info
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     confirmed_variants = request.confirmed_variants or []
     report_json_path = os.path.join(output_dir, "report.json")
@@ -2495,12 +2490,13 @@ async def preview_report_html(order_id: str, request: ReportGenerateRequest):
             partner_info=partner_info,
             order_params=p_raw,
             report_language=(languages[0] if languages else "EN"),
-            disease_gene_json=None,
+            # The same text sources as the PDF, so reviewers approve what is delivered.
+            disease_gene_json=plugin._resolve_disease_gene_json_path(),
             gene_knowledge_db=settings.gene_knowledge_db or None,
-            gene_knowledge_enrich_on_report=False,
-            gene_knowledge_gemini_on_report=False,
-            gemini_api_key=None,
-            gene_knowledge_gemini_model=None,
+            gene_knowledge_enrich_on_report=settings.gene_knowledge_enrich_on_report,
+            gene_knowledge_gemini_on_report=settings.gene_knowledge_gemini_on_report,
+            gemini_api_key=settings.gemini_api_key or None,
+            gene_knowledge_gemini_model=settings.gene_knowledge_gemini_model,
             extra_result_json_paths=_extra_result_json_paths_for_carrier_report(job),
             pdf_template_kind=kind,
         )
@@ -2782,6 +2778,26 @@ async def _generate_nipt_json_delivery(order_id: str, body: Dict[str, Any]):
     )
 
 
+def _single_report_pdf(order_id: str, report_files: Any, languages: List[str]) -> str:
+    """One PDF with every language. The Portal stores a single report per order."""
+    from .report_functions import merge_pdfs
+
+    pdfs = [p for p in (report_files or []) if p.endswith(".pdf") and os.path.isfile(p)]
+    # The plugin only logs a language that failed, so a partial report must stop here.
+    missing = [
+        lang for lang in languages
+        if not any(p.upper().endswith(f"_{lang.upper()}.PDF") for p in pdfs)
+    ]
+    if missing:
+        raise HTTPException(500, f"No PDF was made for: {', '.join(missing)}")
+    if len(pdfs) == 1:
+        return pdfs[0]
+
+    merged = os.path.join(os.path.dirname(pdfs[0]), f"{order_id}_report.pdf")
+    merge_pdfs(pdfs, merged)
+    return merged
+
+
 @app.post("/analysis/order/{order_id}/report")
 async def platform_generate_report(order_id: str, request: Request):
     """Generate report and upload to Platform (nipt-daemon compatible).
@@ -2812,29 +2828,29 @@ async def platform_generate_report(order_id: str, request: Request):
         if not plugin or not hasattr(plugin, "generate_report"):
             raise HTTPException(400, f"No report support for {job.service_code}")
 
+        languages = body.get("languages") or settings.report_language_list
         report_files = await plugin.generate_report(
             job,
             confirmed_variants=body.get("confirmed_variants", []),
             reviewer_info=body.get("reviewer_info", {}),
             patient_info=body.get("patient_info"),
             partner_info=body.get("partner_info"),
-            languages=body.get("languages") or settings.report_language_list,
+            languages=languages,
         )
 
-        platform_client = get_platform_client()
-        uploaded = 0
-        for pdf_path in report_files:
-            if pdf_path.endswith(".pdf") and os.path.exists(pdf_path):
-                result = await platform_client.upload_pdf_report(order_id, pdf_path)
-                if result.status.value == "SUCCESS":
-                    uploaded += 1
+        pdf_path = await asyncio.to_thread(
+            _single_report_pdf, order_id, report_files, languages
+        )
+        result = await get_platform_client().upload_pdf_report(order_id, pdf_path)
+        if result.status.value != "SUCCESS":
+            raise HTTPException(502, f"The Portal did not store the report: {result.message}")
 
         await qm.mark_report_ready(order_id)
 
         return {
             "order_id": order_id,
             "report_files": report_files,
-            "uploaded_count": uploaded,
+            "uploaded_count": 1,
             "status": "success",
         }
     except HTTPException:
