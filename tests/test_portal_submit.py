@@ -55,6 +55,20 @@ class PortalSubmitTests(unittest.TestCase):
         self.assertNotIn("secret-query-key", text)
         self.assertIn("?[REDACTED]", text)
 
+    def test_required_order_prefix_refuses_other_orders(self):
+        from app.config import settings
+        with patch.object(settings, "required_order_prefix", "TEST"):
+            refused = self.post("/orders/NIPT/NIPTAA26120001", self.payload)
+            self.assertEqual(refused.status_code, 400, refused.text)
+            self.enqueue_platform.assert_not_awaited()
+            local_order = {"order_id": "CSAA26120001", "service_code": "carrier_screening"}
+            for action in ("save", "submit"):
+                local = self.post(f"/order/carrier_screening/{action}", local_order)
+                self.assertEqual(local.status_code, 400, local.text)
+                self.assertIn("start with TEST", local.text)
+            accepted = self.post("/orders/NIPT/TEST_ORDER", self.payload)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
     def test_nipt_route_without_redundant_body_type(self):
         response = self.post('/orders/NIPT/TEST_ORDER', self.payload)
         self.assertEqual(response.status_code, 200, response.text)

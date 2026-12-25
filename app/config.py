@@ -73,6 +73,12 @@ class Settings(BaseSettings):
         default="nipt",
         description="Default service_code for Platform API submit when type field doesn't match any alias.",
     )
+    # A second daemon on the same host sets this. Pipeline containers are named after the order,
+    # so an order with the ID of another daemon's order would remove that daemon's container.
+    required_order_prefix: str = Field(
+        default="",
+        description="Refuse Platform orders whose ID does not start with this text. Empty accepts all.",
+    )
     # Custom service code alias overrides (comma-separated key:value).
     # Maps Portal service codes → internal daemon service_code.
     # Example: PLATFORM_SERVICE_ALIASES=nipt2:nipt,exome2:carrier_screening

@@ -1556,6 +1556,15 @@ async def platform_submit_order_typed(
     return await _platform_submit_core(order_id, dto, background, service_code)
 
 
+def _require_order_prefix(order_id: str) -> None:
+    prefix = settings.required_order_prefix.strip()
+    if prefix and not order_id.startswith(prefix):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This daemon only accepts orders that start with {prefix}.",
+        )
+
+
 async def _platform_submit_core(
     order_id: str, dto: SubmitOrderDto, background: BackgroundTasks, service_code: str
 ):
@@ -1566,6 +1575,7 @@ async def _platform_submit_core(
     """
     qm = get_queue_manager()
     try:
+        _require_order_prefix(order_id)
         if not get_plugin(service_code):
             raise HTTPException(
                 status_code=400,
@@ -1879,6 +1889,7 @@ async def _prepare_platform_order(qm, order_id: str, dto: SubmitOrderDto, job: J
 @app.post("/order/{service_code}/save", response_model=OrderSaveResponse)
 async def save_order(service_code: str, req: OrderSubmitRequest = Body(...)):
     """Save order without queueing (for local development / review)."""
+    _require_order_prefix(req.order_id)
     qm = get_queue_manager()
     plugin = get_plugin(service_code)
     if not plugin:
@@ -1941,6 +1952,7 @@ async def start_order(order_id: str, body: StartOrderRequest = Body(StartOrderRe
 @app.post("/order/{service_code}/submit", response_model=OrderSubmitResponse)
 async def submit_order(service_code: str, req: OrderSubmitRequest = Body(...)):
     """Save + immediately queue an order (local API)."""
+    _require_order_prefix(req.order_id)
     qm = get_queue_manager()
     if not get_plugin(service_code):
         raise HTTPException(
