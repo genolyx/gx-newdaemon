@@ -7,10 +7,11 @@ Pipeline Runner
 
 import os
 import asyncio
+import json
 import logging
 import signal
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from .config import settings
 from .models import Job, OrderStatus, NotificationStatus
@@ -22,6 +23,21 @@ from .telegram_notify import schedule_order_telegram
 logger = logging.getLogger(__name__)
 
 _STD_PATH_PREFIXES = ("/usr/local/bin", "/usr/bin", "/bin", "/sbin")
+
+
+def _read_result(path: Optional[str]) -> Dict[str, Any]:
+    """The analysis result to send to the Portal."""
+    if not path or not os.path.isfile(path):
+        raise RuntimeError(f"Analysis result file not found: {path}")
+    try:
+        with open(path, "r", encoding="utf-8") as source:
+            # NaN and Infinity are not valid JSON and the HTTP client refuses to send them.
+            data = json.load(source, parse_constant=lambda _: None)
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Analysis result file could not be read: {path}: {error}") from error
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError(f"Analysis result file is empty: {path}")
+    return data
 
 
 def _pipeline_subprocess_env() -> dict:
@@ -401,22 +417,15 @@ class PipelineRunner:
                     logger.error("[%s] %s", job.service_code, error_msg)
                     raise RuntimeError(error_msg)
 
+            # An order without a readable result must fail here. Reporting it as completed
+            # would send the Portal an empty result to review.
+            result_data = _read_result(plugin.result_json_path(job))
+
             # ── Step 6: 완료 알림 ──
             done_msg = "Analysis completed"
             if upload_warning:
                 done_msg = f"Analysis completed ({upload_warning})"
             await self._update_status(job, OrderStatus.COMPLETED, 100, done_msg)
-
-            # 결과 JSON 읽기 (Portal이 full result data를 기대)
-            result_data = None
-            result_json_path = os.path.join(job.output_dir or "", f"{job.order_id}.json")
-            if os.path.isfile(result_json_path):
-                try:
-                    import json as _json
-                    with open(result_json_path, "r", encoding="utf-8") as _f:
-                        result_data = _json.load(_f)
-                except Exception as _e:
-                    logger.warning(f"[{job.service_code}] Could not read result JSON {result_json_path}: {_e}")
 
             await self._platform_client.notify_analysis_result(
                 job.order_id, job.service_code, success=True,

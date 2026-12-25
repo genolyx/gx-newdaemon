@@ -2360,6 +2360,9 @@ class CarrierScreeningPlugin(ServicePlugin):
                 pass
             return False
 
+    def result_json_path(self, job: Job) -> Optional[str]:
+        return carrier_result_json_path(job)
+
     # ─── Step 5: 출력 파일 목록 ────────────────────────────
 
     async def get_output_files(self, job: Job) -> List[OutputFile]:

@@ -5,6 +5,7 @@ Service Plugin Base Class
 """
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 
@@ -117,6 +118,10 @@ class ServicePlugin(ABC):
             OutputFile 객체 목록
         """
         ...
+
+    def result_json_path(self, job: Job) -> Optional[str]:
+        """The JSON file sent to the Portal as the analysis result."""
+        return os.path.join(job.output_dir or "", f"{job.order_id}.json")
 
     def get_pipeline_cwd(self, job: Job) -> Optional[str]:
         """
